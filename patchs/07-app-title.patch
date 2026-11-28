@@ -1,0 +1,67 @@
+# Option --app-title de scripts/build_ipa_from_nsp.py (réglage APP_TITLE) : le nom complet de l'app quand celui de l'écran
+# d'accueil (--app-name) est court, par exemple --app-name FFX --app-title "FINAL FANTASY X".
+# dm/ios/tools/build_ipa.sh : DM_APP_TITLE écrit CFBundleName et une clé DMAppTitle dans Info.plist.
+# dm/ios/Sources/Launcher.swift : l'écran de démarrage de l'app affiche DMAppTitle, sinon le nom de l'écran d'accueil comme avant.
+# --app-name et --icon existent déjà dans nxnative ; ce patch n'y touche pas. Sans --app-title, rien ne change.
+# Dépendances : 06 pour s'appliquer (lignes voisines de Launcher.swift). Sans 01 et 03, ses blocs de build_ipa_from_nsp.py
+# s'appliquent quand même, avec un décalage de lignes.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
+index cbfbf8c..e66ade6 100644
+--- a/dm/ios/Sources/Launcher.swift
++++ b/dm/ios/Sources/Launcher.swift
+@@ -156,7 +156,8 @@ private struct LauncherView: View {
+                     .clipShape(RoundedRectangle(cornerRadius: size * 22 / 96))
+                     .accessibilityHidden(true)
+             }
+-            Text((info("CFBundleDisplayName") as? String) ?? "Game")
++            // DMAppTitle: the full name when the home-screen label is a short one (build_ipa.sh DM_APP_TITLE: FFX on the home screen, FINAL FANTASY X here)
++            Text((info("DMAppTitle") as? String) ?? (info("CFBundleDisplayName") as? String) ?? "Game")
+                 .font(.title.weight(.bold)).multilineTextAlignment(.center)
+             Text("\(DmText.tr("Version")) \((info("CFBundleShortVersionString") as? String) ?? "")")
+                 .font(.callout).foregroundStyle(.secondary)
+diff --git a/dm/ios/tools/build_ipa.sh b/dm/ios/tools/build_ipa.sh
+index cfb2152..ad10605 100755
+--- a/dm/ios/tools/build_ipa.sh
++++ b/dm/ios/tools/build_ipa.sh
+@@ -215,6 +215,10 @@ xcodegen generate -q > /dev/null || die "xcodegen"
+ COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty
+   /usr/libexec/PlistBuddy -c "Add :DMCommit string $COMMIT" Gen/Info.plist > /dev/null || die "DMCommit"; t "source: $COMMIT"; }
+ case "$MSLDIR" in b-*) /usr/libexec/PlistBuddy -c "Add :DMChain string ${MSLDIR#b-}" Gen/Info.plist > /dev/null || die "DMChain";; esac
++# DM_APP_TITLE=<full name> (the NSP script's --app-title): the app's full name when DM_DISPLAY_NAME, the home-screen label, is a short one (FFX for FINAL FANTASY X): CFBundleName, and DMAppTitle, the
++# title the launcher shows (Launcher.swift; without it, the home-screen name). Unset: CFBundleName stays $(PRODUCT_NAME) and the launcher shows the home-screen name, as before
++if [ -n "${DM_APP_TITLE:-}" ]; then
++  plutil -replace CFBundleName -string "$DM_APP_TITLE" Gen/Info.plist && plutil -replace DMAppTitle -string "$DM_APP_TITLE" Gen/Info.plist || die "DM_APP_TITLE"; t "full name: $DM_APP_TITLE (home screen: $DM_DISPLAY_NAME)"; fi
+ # DM_METAL_CAPTURE=1: a development build that may write GPU frame captures (MetalCaptureEnabled; the host's DM_GPU_CAPTURE switch writes them to Documents/gpu_captures)
+ if [ "${DM_METAL_CAPTURE:-0}" = 1 ]; then /usr/libexec/PlistBuddy -c "Add :MetalCaptureEnabled bool true" Gen/Info.plist > /dev/null || die "MetalCaptureEnabled"; t "Metal frame capture: enabled (DM_METAL_CAPTURE=1)"; fi
+ RP=; if [ -n "${PROGRAMS_TSV:-}" ]; then   # a game of several programs: each program's files, which the Xcode build phase copies under p<index> as the IPA has them (stage_resources.sh)
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 112f968..200239f 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -58,6 +58,7 @@ TITLE_ID = ''                           # the game to pack when the folder holds
+ WORK_DIR = ''                           # the game's build folder (empty = <title ID>_build in the NSP folder); the extracted files, shader cache and temporary files live there, and the IPA (or app) goes beside it unless OUT_IPA names it
+ OUT_IPA = ''                            # output IPA (empty = <the profile's ipa> in the NSP folder); with PLATFORM 'mac-app' the output app (empty = <game name>.app in the NSP folder)
+ APP_NAME = ''                           # app name on the home screen (empty = the game name in the base NSP)
++APP_TITLE = ''                          # the app's full name (CFBundleName, and the title on the app's own start screen) when the home-screen name is a short one (empty = the home-screen name for the title, CFBundleName as before); iOS only
+ BUNDLE_ID = ''                          # the app's bundle ID (empty = saved per-game Xcode ID, else org.nxnative.<base game title ID in lowercase>)
+ ICON = ''                               # the app icon, a JPEG or PNG of any size (empty = the game's icon from its control data; a dump has none, a NUP may have none)
+ FALLBACK_ICON = ''                      # the app icon only when ICON is empty and the game has none of its own (a dump, a NUP without one); empty = such an app's icon is blank
+@@ -3345,6 +3346,8 @@ def parse_args(argv):
+     ap.add_argument('-p', '--package', help='version packed into the IPA, e.g. v327680 / v0 (default: the newest in the folder)')
+     ap.add_argument('-o', '--out', help='output IPA, or app with --platform mac-app (default: <the profile\'s ipa>, or <game name>.app, in the NSP folder)')
+     ap.add_argument('--app-name', help='app name on the home screen (default: the game name in the base NSP)')
++    ap.add_argument('--app-title', help='iOS: the app\'s full name (CFBundleName and the title on the app\'s start screen), for a short --app-name the home screen does not cut, '
++                    'e.g. --app-name FFX --app-title "FINAL FANTASY X" (default: the APP_TITLE setting, else the home-screen name)')
+     ap.add_argument('--bundle-id', help='the app\'s bundle ID (default: saved Xcode ID when preparing again, else org.nxnative.<base game title ID in lowercase>)')
+     ap.add_argument('--romfs', choices=('bundle', 'separate'), help='bundle = the game files go into the IPA (default: the ROMFS setting, bundle); separate = they stay out of the IPA and the Xcode app: the build is small and fast, and the RomFS image '
+                     'is copied to the phone once per game version with the scripts/push_romfs.sh command printed at the end (the app refuses an image of another version)')
+@@ -3856,6 +3859,7 @@ def main(args=None):
+     if separate: ipa_env['DM_COPY_ROMFS'] = 'NO'; say('game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at ' + str(romfs))
+     if shader_files: ipa_env['DM_SHADER_FILES'] = '1'; say('shader library: its separate files (DM_SHADER_FILES=1), for install tools that cannot copy a large file')
+     if app_version: ipa_env['DM_APP_VERSION'] = app_version
++    if args.app_title or APP_TITLE: ipa_env['DM_APP_TITLE'] = args.app_title or APP_TITLE   # build_ipa.sh: CFBundleName and DMAppTitle (the launcher's title)
+     if icon: ipa_env['DM_ICON'] = str(icon); say(f'app icon: {icon}')   # app icon (found above)
+     else: say(('no game icon: the NUP carries none' if nup else 'no game icon: a dump folder has no control data') + '; the home-screen icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if dump else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the home-screen icon will be blank')
+     if env_file: ipa_env['DM_ENV_FILE'] = str(Path(os.path.expanduser(env_file)).resolve())

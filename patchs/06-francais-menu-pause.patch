@@ -1,0 +1,628 @@
+# Français de l'app, réglages propres au jeu dans le menu de la roue crantée, pause du jeu sous ce menu.
+# dm/ios/Sources/LauncherSettings.swift : table DmText (texte anglais exact vers sa traduction), choisie par la langue du jeu
+#   (DM_LANG) ; seule une table française existe. Launcher.swift, LauncherRow.swift, GameMenu.swift, SaveSyncReport.swift passent
+#   leurs textes par DmText ; tailles et dates dans la langue du jeu. Sans table pour la langue, tout reste en anglais.
+# dm/ios/Sources/DmGameMenu.h, GameMenu.swift, DmGamepad.m (fin du fichier) : deux sections propres au jeu dans le menu,
+#   « Manette tactile » (taille, opacité, manette affichée ou masquée) et « Boosters » (interrupteur des combats aléatoires).
+#   Aucune section pour les autres jeux.
+# dm/ios/Sources/front_ios.m (front_ios_menu_pause), DmGamepad.m (classe DmMenuButton), dm/host/hle_os.c, dm.h, hle.h : le jeu se
+#   met en pause tant que le menu est ouvert (horloge du jeu gelée par une raison 5, son suspendu, dernière image gardée).
+#   Pour FINAL FANTASY X/X-2 seulement.
+# Dépendances : s'applique seul, mais ses blocs de DmGamepad.m appellent ffxZones, fxPref, ffxPoll et fxSettingsChanged, ajoutés
+# par 05 : à appliquer après 05.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+index 38eb09e..be7041a 100644
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -183,7 +183,7 @@ uint64_t guest_ticks(void);           // The guest's system counter on that cloc
+ int dm_detclock_enabled(void);
+ void guest_clock_freeze(int on);
+ void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation; Stop / Flush / Finalize cancel the wait
+-void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (0 tick hold, 1 background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init); see hle_os.c
++void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (0 tick hold, 1 background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 iOS in-game menu); see hle_os.c
+ void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits while backgrounded or preparing (hle_os.c)
+ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
+ void dm_guest_frame_tick(void);        // Called on every present (hle_nvn.c): when DM_DETCLOCK is on, advances the guest clock by one fixed step
+diff --git a/dm/host/hle.h b/dm/host/hle.h
+index 37430ff..2c9c3e7 100644
+--- a/dm/host/hle.h
++++ b/dm/host/hle.h
+@@ -53,7 +53,7 @@ int dm_detclock_enabled(void);
+ uint64_t dm_guest_frame(void);        // Incremented each time the host presents a frame; unaffected by machine load
+ void guest_clock_freeze(int on);
+ void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation
+-void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (0 tick hold, 1 background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init); see hle_os.c
++void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (0 tick hold, 1 background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 iOS in-game menu); see hle_os.c
+ void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits while backgrounded or preparing (hle_os.c)
+ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
+ 
+diff --git a/dm/host/hle_os.c b/dm/host/hle_os.c
+index 5f698d1..a3864a8 100644
+--- a/dm/host/hle_os.c
++++ b/dm/host/hle_os.c
+@@ -88,7 +88,8 @@ static void guest_clock_freeze_apply(int on) {
+     if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
+     else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
+ }
+-// Freezing has several unrelated reasons (0 freeze tick for testing / loading screen, 1 App in background, 2 system keyboard up, 3 NVN prepare step, 4 NVN pipeline archive init):
++// Freezing has several unrelated reasons (0 freeze tick for testing / loading screen, 1 App in background, 2 system keyboard up, 3 NVN prepare step, 4 NVN pipeline archive init,
++// 5 the iOS in-game menu on screen: the game pauses under it, front_ios.m front_ios_menu_pause):
+ // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
+ // would release the clock early
+ static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
+@@ -98,7 +99,7 @@ static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_g
+ // step or pipeline archive open (reasons 3 and 4: seconds on a slow disk or cold prebuild) let Vanillaware's main thread skip hundreds of frames and advance into texture teardown
+ // before frame 1 finished (13 Sentinels: Aegis Rim, SIGSEGV at main+0x309128 / +0x309e28). Guest reads of the system counter (the cntpct gate, svc GetSystemTick) wait while any
+ // GFZ_WAIT_MASK reason holds; host work (dm_host_work: inside a submit or present, which the graphics suspend waits for) reads the frozen clock, as do the other reasons
+-enum { GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) };
++enum { GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) };   // 5: the in-game menu pauses the game as the background does (its picture stays, its sound is suspended)
+ static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_gfz_wait;
+ // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
+ __thread uint64_t dm_clock_reads;
+diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
+index 784727b..534a169 100644
+--- a/dm/ios/Sources/DmGameMenu.h
++++ b/dm/ios/Sources/DmGameMenu.h
+@@ -12,6 +12,21 @@ bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
+ void dm_pad_layout_set(int layout);   // releases every touch first, and is saved for the next start
+ void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+ bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
++void front_ios_menu_pause(int on);   // front_ios.m: 1 as the menu shows, 0 as it ends (DmGamepad.m DmMenuButton, FINAL FANTASY X/X-2 only): the game pauses under it
++// The game's own switches (DmGamepad.m; FINAL FANTASY X/X-2's "Boosters" section), shown in a section of their own; none for most games
++int dm_game_switches(void);                   // how many (0: no section)
++const char *dm_game_switches_title(void);     // the section's title
++const char *dm_game_switch_title(int i);
++int dm_game_switch_state(int i);              // 1 on, 0 off, -1 not known yet (the row is disabled)
++void dm_game_switch_toggle(int i);
++// The game's own choices (DmGamepad.m; FINAL FANTASY X/X-2's on-screen gamepad: size, opacity, shown / hidden), a section of their own before the switches; none for most games
++int dm_game_choices(void);                    // how many (0: no section)
++const char *dm_game_choices_title(void);      // the section's title
++const char *dm_game_choice_title(int i);
++int dm_game_choice_options(int i);            // how many options
++const char *dm_game_choice_option(int i, int k);
++int dm_game_choice_value(int i);              // the option picked
++void dm_game_choice_set(int i, int k);        // saved, and applied at once
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 1287461..4e4c839 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -297,6 +297,17 @@ @interface DmMenuButton : UIButton
+ @end
+ @implementation DmMenuButton
+ - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e { DmGamepad *pad = (DmGamepad *)self.superview; return [pad menuTakes:[self convertPoint:p toView:pad]]; }
++// FINAL FANTASY X/X-2: the game pauses while the menu is on screen (front_ios.m front_ios_menu_pause, a level). UIControl's own delegate methods of its menu's interaction,
++// super first: willDisplay as it shows, willEnd however it ends (a pick, a tap outside, a dismissal by the system); leaving the window (the pad taken down) also resumes
++- (void)contextMenuInteraction:(UIContextMenuInteraction *)i willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)c animator:(id<UIContextMenuInteractionAnimating>)a {
++    [super contextMenuInteraction:i willDisplayMenuForConfiguration:c animator:a];
++    if (ffxZones()) front_ios_menu_pause(1);
++}
++- (void)contextMenuInteraction:(UIContextMenuInteraction *)i willEndForConfiguration:(UIContextMenuConfiguration *)c animator:(id<UIContextMenuInteractionAnimating>)a {
++    [super contextMenuInteraction:i willEndForConfiguration:c animator:a];
++    if (ffxZones()) front_ios_menu_pause(0);
++}
++- (void)willMoveToWindow:(UIWindow *)w { [super willMoveToWindow:w]; if (!w && ffxZones()) front_ios_menu_pause(0); }
+ @end
+ static __weak DmGamepad *g_view;
+ static void pads_start(void);   // Physical controllers, below
+@@ -1932,6 +1943,43 @@ int front_ctrl_support(int min, int max) {
+     return g_cp_ok;
+ }
+ 
++// ---- The game's own switches in the in-game menu (DmGameMenu.h, GameMenu.swift: a section of their own) ----
++// FINAL FANTASY X/X-2 only (a game of the collection running): one row per entry, its state read each time the menu opens; add an entry for another switch
++static void ffx_toggle_encounters(void) { dm_ffx_button(4); }
++static const struct { const char *title; int (*state)(void); void (*toggle)(void); } k_switch[] = {
++    {"Rencontres aléatoires", dm_ffx_encounters, ffx_toggle_encounters},
++};
++int dm_game_switches(void) { return ffxZones() && dm_ffx_context() != -1 ? (int)(sizeof k_switch / sizeof *k_switch) : 0; }
++const char *dm_game_switches_title(void) { return "Boosters"; }
++const char *dm_game_switch_title(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].title : ""; }
++int dm_game_switch_state(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].state() : -1; }
++void dm_game_switch_toggle(int i) {
++    if (i < 0 || i >= dm_game_switches() || k_switch[i].state() < 0) return;
++    LOG("front end: in-game menu: %s %s", k_switch[i].title, k_switch[i].state() ? "off" : "on");
++    k_switch[i].toggle();
++    dispatch_async(dispatch_get_main_queue(), ^{ [g_view ffxPoll]; });   // the moon beside the gear follows at once
++}
++
++// The full gamepad's own settings (DmGameMenu.h, GameMenu.swift: a section of their own, before "Boosters"): FINAL FANTASY X/X-2's Tap layout only; saved in NSUserDefaults
++static const struct { const char *title; int n; const char *opts[4]; } k_choice[] = {
++    {"Taille des touches", 3, {"Normale", "Petite", "Grande"}},
++    {"Opacité des touches", 4, {"100\u00a0%", "70\u00a0%", "45\u00a0%", "25\u00a0%"}},
++    {"Manette à l'écran", 2, {"Affichée", "Masquée"}},
++};
++int dm_game_choices(void) { return ffxZones() && dm_ffx_context() != -1 && dm_pad_layout() == 2 ? (int)(sizeof k_choice / sizeof *k_choice) : 0; }
++const char *dm_game_choices_title(void) { return "Manette tactile"; }
++const char *dm_game_choice_title(int i) { return i >= 0 && i < dm_game_choices() ? k_choice[i].title : ""; }
++int dm_game_choice_options(int i) { return i >= 0 && i < dm_game_choices() ? k_choice[i].n : 0; }
++const char *dm_game_choice_option(int i, int k) { return k >= 0 && k < dm_game_choice_options(i) ? k_choice[i].opts[k] : ""; }
++int dm_game_choice_value(int i) { return i >= 0 && i < dm_game_choices() ? fxPref(i) : -1; }
++void dm_game_choice_set(int i, int k) {
++    if (k < 0 || k >= dm_game_choice_options(i)) return;
++    LOG("front end: in-game menu: %s: %s", k_choice[i].title, k_choice[i].opts[k]);
++    [NSUserDefaults.standardUserDefaults setInteger:k forKey:k_fx_pref[i]];
++    if (NSThread.isMainThread) [g_view fxSettingsChanged];
++    else dispatch_async(dispatch_get_main_queue(), ^{ [g_view fxSettingsChanged]; });
++}
++
+ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v; }
+ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
+ void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
+diff --git a/dm/ios/Sources/GameMenu.swift b/dm/ios/Sources/GameMenu.swift
+index 1dbdfef..c428d4d 100644
+--- a/dm/ios/Sources/GameMenu.swift
++++ b/dm/ios/Sources/GameMenu.swift
+@@ -26,7 +26,11 @@ enum GameMenuText: Int, CaseIterable {
+         return text.isEmpty ? label.english : text
+     }
+ 
+-    var text: String { Self.line(self, in: getenv("DM_GAME_MENU_TEXT").flatMap { String(validatingCString: $0) }) }
++    var text: String {   // a front end's DM_GAME_MENU_TEXT line, else the game language's table (DmText, LauncherSettings.swift), else English
++        let payload = getenv("DM_GAME_MENU_TEXT").flatMap { String(validatingCString: $0) }
++        let given = Self.line(self, in: payload)
++        return given == english ? DmText.tr(english) : given
++    }
+ }
+ 
+ @_cdecl("dm_game_menu")
+@@ -36,7 +40,7 @@ public func dmGameMenu() -> UnsafeMutableRawPointer {
+     return Unmanaged.passRetained(menu).toOpaque()
+ }
+ 
+-private func gameMenuItems() -> [UIMenuElement] {
++func gameMenuItems() -> [UIMenuElement] {   // internal, so the harness tests can read the rows
+     let names = ["2D", "3D", GameMenuText.tap.text]
+     let layouts = (0..<3).filter { dm_pad_layout_offered(Int32($0)) }.map { l in
+         UIAction(title: names[l], state: dm_pad_layout() == l ? .on : .off) { _ in dm_pad_layout_set(Int32(l)) }
+@@ -53,6 +57,25 @@ private func gameMenuItems() -> [UIMenuElement] {
+         }
+     }
+     if !placed { items.insert(UIMenu(options: .displayInline, children: [layout]), at: 0) }
++    let choices = Int(dm_game_choices())   // the game's own choices (DmGamepad.m), before its switches: none for most games
++    if choices > 0 {
++        let rows = (0..<choices).map { i -> UIMenuElement in
++            let now = Int(dm_game_choice_value(Int32(i)))
++            let options = (0..<Int(dm_game_choice_options(Int32(i)))).map { k in
++                UIAction(title: String(cString: dm_game_choice_option(Int32(i), Int32(k))), state: k == now ? .on : .off) { _ in dm_game_choice_set(Int32(i), Int32(k)) }
++            }
++            return UIMenu(title: String(cString: dm_game_choice_title(Int32(i))), options: .singleSelection, children: options)
++        }
++        items.append(UIMenu(title: String(cString: dm_game_choices_title()), options: .displayInline, children: rows))
++    }
++    let switches = Int(dm_game_switches())   // the game's own switches (DmGamepad.m), last, under a heading: none for most games
++    if switches > 0 {
++        let rows = (0..<switches).map { i -> UIMenuElement in
++            let now = dm_game_switch_state(Int32(i))
++            return UIAction(title: String(cString: dm_game_switch_title(Int32(i))), attributes: now < 0 ? .disabled : [], state: now > 0 ? .on : .off) { _ in dm_game_switch_toggle(Int32(i)) }
++        }
++        items.append(UIMenu(title: String(cString: dm_game_switches_title()), options: .displayInline, children: rows))
++    }
+     return items
+ }
+ 
+@@ -61,12 +84,12 @@ private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {
+     let attributes: UIMenuElement.Attributes = fixed ? .disabled : []
+     func pick(_ v: String) { m.choose(s, v); _ = dm_setting_live(s.env, v) }
+     if s.kind == "toggle" {
+-        let a = UIAction(title: s.label, attributes: attributes, state: now == s.onValue ? .on : .off) { _ in pick(now == s.onValue ? s.offValue : s.onValue) }
++        let a = UIAction(title: DmText.tr(s.label), attributes: attributes, state: now == s.onValue ? .on : .off) { _ in pick(now == s.onValue ? s.offValue : s.onValue) }
+         if fixed { a.subtitle = GameMenuText.fixedSetting.text }
+         return a
+     }
+     let options = offeredOptions(s, current: now)
+-    let current = options.first { $0[0] == now }?[1] ?? now
+-    let actions = options.map { o in UIAction(title: o[1], attributes: attributes, state: o[0] == now ? .on : .off) { _ in pick(o[0]) } }
+-    return UIMenu(title: s.label, subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, options: .singleSelection, children: actions)
++    let current = DmText.tr(options.first { $0[0] == now }?[1] ?? now)
++    let actions = options.map { o in UIAction(title: DmText.tr(o[1]), attributes: attributes, state: o[0] == now ? .on : .off) { _ in pick(o[0]) } }
++    return UIMenu(title: DmText.tr(s.label), subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, options: .singleSelection, children: actions)
+ }
+diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
+index 6f47ee9..cbfbf8c 100644
+--- a/dm/ios/Sources/Launcher.swift
++++ b/dm/ios/Sources/Launcher.swift
+@@ -22,34 +22,34 @@ private struct CloudSavesSection: View {
+     var body: some View {
+         Section {
+             HStack {
+-                Text("Cloud saves")
++                Text(DmText.tr("Cloud saves"))
+                 Spacer()
+-                Text(folder.isEmpty ? "Off" : (folder as NSString).lastPathComponent)
++                Text(folder.isEmpty ? DmText.tr("Off") : (folder as NSString).lastPathComponent)
+                     .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+             }
+-            Button(folder.isEmpty ? "Choose a folder in iCloud Drive…" : "Choose a different folder…") { picking = true }
++            Button(DmText.tr(folder.isEmpty ? "Choose a folder in iCloud Drive…" : "Choose a different folder…")) { picking = true }
+                 .disabled(checking)
+                 // The sheet sits on the button, not on the Section: SwiftUI hands a Section's modifiers to every row, so one tap presented a picker per row and they invalidated each other (LNPANDY/NX2Apple#315).
+                 .sheet(isPresented: $picking) {
+                     DocumentPicker(types: [.folder]) { url in
+                         picking = false
+                         if dm_store_cloud_saves(url) {
+-                            note = "Saved. The game uses this folder when you press Play."
++                            note = DmText.tr("Saved. The game uses this folder when you press Play.")
+                             refresh()
+                         } else {
+-                            note = "That folder could not be remembered — try a different one."
++                            note = DmText.tr("That folder could not be remembered — try a different one.")
+                         }
+                     } onCancel: { picking = false }
+                 }
+             if !folder.isEmpty {
+-                Button("Turn off cloud saves", role: .destructive) {
++                Button(DmText.tr("Turn off cloud saves"), role: .destructive) {
+                     dm_clear_cloud_saves(); refresh(); note = ""
+                 }
+                 .disabled(checking)
+             }
+         } footer: {
+             Text(note.isEmpty
+-                 ? "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups."
++                 ? DmText.tr("Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.")
+                  : note)
+         }
+         .onAppear(perform: refresh)
+@@ -59,7 +59,7 @@ private struct CloudSavesSection: View {
+         var stale: ObjCBool = false
+         folder = dm_cloud_saves_path(&stale) ?? ""
+         if stale.boolValue && folder.isEmpty {
+-            note = "The folder you chose before is no longer readable. Please choose it again."
++            note = DmText.tr("The folder you chose before is no longer readable. Please choose it again.")
+         }
+     }
+ }
+@@ -125,18 +125,18 @@ private struct LauncherView: View {
+         .confirmationDialog(SaveSyncReport.chooseTitle, isPresented: isAsking(.choose), titleVisibility: .visible, presenting: report) { r in
+             Button(r.localLabel(here: "iPhone")) { go(r.localChoice) }
+             Button(r.cloudLabel) { go(r.cloudChoice) }
+-            Button("Cancel", role: .cancel) {}
++            Button(DmText.tr("Cancel"), role: .cancel) {}
+         } message: { r in Text(r.chooseMessage(here: "iPhone")) }
+         .confirmationDialog(SaveSyncReport.unreadableTitle, isPresented: isAsking(.unreadable), titleVisibility: .visible, presenting: report) { r in
+-            Button("Play This iPhone's Save") { go("offline") }   // the mount does not wait for the cloud again
+-            Button("Try Again") { DispatchQueue.main.async { start() } }
+-            Button("Cancel", role: .cancel) {}
++            Button(DmText.tr("Play This iPhone's Save")) { go("offline") }   // the mount does not wait for the cloud again
++            Button(DmText.tr("Try Again")) { DispatchQueue.main.async { start() } }
++            Button(DmText.tr("Cancel"), role: .cancel) {}
+         } message: { r in Text(r.unreadableMessage(here: "iPhone")) }
+         .confirmationDialog(SaveSyncReport.missingTitle, isPresented: isAsking(.missing), titleVisibility: .visible, presenting: report) { r in
+-            Button("Try Again") { DispatchQueue.main.async { start() } }
+-            Button("Play Without Sending") { go("offline") }   // this iPhone's save, not sent: the next start compares again
++            Button(DmText.tr("Try Again")) { DispatchQueue.main.async { start() } }
++            Button(DmText.tr("Play Without Sending")) { go("offline") }   // this iPhone's save, not sent: the next start compares again
+             Button(r.sendLabel(here: "iPhone"), role: .destructive) { go(r.localChoice) }   // local:none
+-            Button("Cancel", role: .cancel) {}
++            Button(DmText.tr("Cancel"), role: .cancel) {}
+         } message: { r in Text(r.missingMessage(here: "iPhone")) }
+         .task {
+             while !Task.isCancelled {
+@@ -158,7 +158,7 @@ private struct LauncherView: View {
+             }
+             Text((info("CFBundleDisplayName") as? String) ?? "Game")
+                 .font(.title.weight(.bold)).multilineTextAlignment(.center)
+-            Text("Version \((info("CFBundleShortVersionString") as? String) ?? "")")
++            Text("\(DmText.tr("Version")) \((info("CFBundleShortVersionString") as? String) ?? "")")
+                 .font(.callout).foregroundStyle(.secondary)
+             playButton
+         }
+@@ -169,24 +169,24 @@ private struct LauncherView: View {
+             ForEach(m.sections, id: \.self) { section in
+                 let rows = m.rows(in: section)
+                 if !rows.isEmpty {
+-                    Section(section) {
++                    Section(DmText.tr(section)) {
+                         ForEach(rows) { SettingRow(s: $0, m: m) }
+                     }
+                 }
+             }
+             Section {
+-                Button("Reset to tested defaults") { m.reset() }
++                Button(DmText.tr("Reset to tested defaults")) { m.reset() }
+                     .disabled(!m.changed)
+             } footer: {
+-                Text("Brings back all settings this game was tested with.")
++                Text(DmText.tr("Brings back all settings this game was tested with."))
+             }
+             // The background save check reads the selected folder until it returns.
+             CloudSavesSection(checking: checking)
+             Section {
+                 HStack {
+-                    Text("Memory available")
++                    Text(DmText.tr("Memory available"))
+                     Spacer()
+-                    Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory)).monospacedDigit().foregroundStyle(.secondary)
++                    Text(DmText.bytes(Int64(memory), memory: true)).monospacedDigit().foregroundStyle(.secondary)   // in the game language: Go / Mo in French
+                 }
+             }
+         }
+@@ -195,12 +195,12 @@ private struct LauncherView: View {
+     }
+ 
+     @ViewBuilder var playButton: some View {
+-        let button = Button(action: start) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking)
++        let button = Button(action: start) { Text(DmText.tr("Play")).font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking)
+         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
+         if checking {
+             VStack(spacing: 6) {
+-                HStack(spacing: 6) { ProgressView(); Text("Checking the cloud save…").font(.callout).foregroundStyle(.secondary) }
+-                Button("Play Without It") { check += 1; go("offline") }.font(.callout)
++                HStack(spacing: 6) { ProgressView(); Text(DmText.tr("Checking the cloud save…")).font(.callout).foregroundStyle(.secondary) }
++                Button(DmText.tr("Play Without It")) { check += 1; go("offline") }.font(.callout)
+             }
+         }
+     }
+diff --git a/dm/ios/Sources/LauncherRow.swift b/dm/ios/Sources/LauncherRow.swift
+index e6f79ea..2d5e8e4 100644
+--- a/dm/ios/Sources/LauncherRow.swift
++++ b/dm/ios/Sources/LauncherRow.swift
+@@ -12,8 +12,8 @@ struct SettingRow: View {
+ 
+     private var locked: Bool { m.fixed.contains(s.env) }
+     private var note: String {
+-        guard locked else { return s.note }
+-        return (s.note.isEmpty ? "" : s.note + " · ") + (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file")
++        guard locked else { return DmText.tr(s.note) }
++        return (s.note.isEmpty ? "" : DmText.tr(s.note) + " · ") + DmText.tr(m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file")
+     }
+     private var rangeValue: Binding<Double> {
+         Binding(get: { Double(m.values[s.env] ?? s.def) ?? s.max ?? 1 },
+@@ -23,7 +23,7 @@ struct SettingRow: View {
+ 
+     private var settingLabel: some View {
+         VStack(alignment: .leading, spacing: 4) {
+-            Text(s.label)
++            Text(DmText.tr(s.label))
+             if !note.isEmpty { Text(note).font(.footnote).foregroundStyle(.secondary) }
+         }
+     }
+@@ -33,7 +33,7 @@ struct SettingRow: View {
+             switch s.kind {
+             case "choice":
+                 Picker(selection: m.binding(s)) {
+-                    ForEach(offeredOptions(s, current: m.values[s.env]), id: \.[0]) { Text($0[1]).tag($0[0]) }
++                    ForEach(offeredOptions(s, current: m.values[s.env]), id: \.[0]) { Text(DmText.tr($0[1])).tag($0[0]) }
+                 } label: {
+                     settingLabel
+                 }
+@@ -46,7 +46,7 @@ struct SettingRow: View {
+                         Text(percentage).monospacedDigit().foregroundStyle(.secondary)
+                     }
+                     Slider(value: rangeValue, in: (s.min ?? 0)...(s.max ?? 1), step: s.step ?? 0.05)
+-                        .accessibilityLabel(s.label)
++                        .accessibilityLabel(DmText.tr(s.label))
+                         .accessibilityValue(percentage)
+                 }
+             default:
+diff --git a/dm/ios/Sources/LauncherSettings.swift b/dm/ios/Sources/LauncherSettings.swift
+index 29e9e73..497cb2d 100644
+--- a/dm/ios/Sources/LauncherSettings.swift
++++ b/dm/ios/Sources/LauncherSettings.swift
+@@ -34,6 +34,101 @@ struct Setting: Decodable, Identifiable {
+ }
+ struct SettingsFile: Decodable { let settings: [Setting] }
+ 
++// Player-facing texts in the game's language. English is the source everywhere (settings.tsv's labels, notes and option names, the launcher's and the in-game menu's own texts);
++// each other language is a table from the exact English text to its translation, picked by the game language (DM_LANG: the one the IPA was packed with, main.m sets it from
++// DMLanguage, unless an env file sets another). A text a table lacks stays English, so a new setting shows in English until its line is added here.
++// DM_GAME_MENU_TEXT (GameMenu.swift), when a front end passes it, still wins for the menu's own four texts.
++enum DmText {
++    static func tr(_ english: String) -> String {
++        guard let base = table, !english.isEmpty else { return english }
++        return tables[base]?[english] ?? english
++    }
++    /// The game language's code (DM_LANG) when the app has a table for it ("fr", "fr-CA"), else nil: the texts stay English
++    static var language: String? {
++        guard let lang = getenv("DM_LANG").flatMap({ String(validatingCString: $0) }), let base = baseOf(lang), tables[base] != nil else { return nil }
++        return lang
++    }
++    private static var table: String? { language.flatMap(baseOf) }
++    private static func baseOf(_ lang: String) -> String? { lang.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) }   // fr and fr-CA read the same table
++    static var isFrench: Bool { table == "fr" }
++    /// Dates and sizes in the game language when it has a table (French: "Go", "Mo", "aujourd'hui"), else as the system formats them, as before
++    static var locale: Locale { language.map { Locale(identifier: $0) } ?? .current }
++    /// A size in bytes, as ByteCountFormatter writes it, in the game language (French: 6,84 Go, 4,3 Mo, 2 ko). memory: the memory style (powers of 1024), else the file style
++    static func bytes(_ n: Int64, memory: Bool = false) -> String {
++        guard language != nil else { return ByteCountFormatter.string(fromByteCount: n, countStyle: memory ? .memory : .file) }
++        return n.formatted(.byteCount(style: memory ? .memory : .file).locale(locale))
++    }
++    static let tables: [String: [String: String]] = ["fr": french]
++    static let french: [String: String] = [
++        // the in-game menu's own texts (GameMenuText)
++        "More settings on the start screen": "Autres réglages sur l'écran d'accueil",
++        "Controller layout": "Disposition manette",   // short: one line in the in-game menu on an iPhone ("Disposition de la manette" took two)
++        "Tap": "Tactile",
++        "Set in env.txt": "Défini dans env.txt",
++        // settings.tsv: section headings
++        "Game": "Jeu", "Controls": "Commandes", "Performance": "Performances",
++        // settings.tsv: labels and options
++        "Frame rate": "Fréquence d'images",
++        "Dynamic resolution": "Résolution dynamique",
++        "Lets the game lower its resolution under load. Turn off to keep full resolution for the selected console mode.":
++            "Le jeu peut baisser sa résolution quand il est très sollicité. Désactivez pour garder la pleine résolution du mode console choisi.",
++        "Render scale": "Échelle de rendu",
++        "Console mode": "Mode console", "Docked": "Mode TV", "Handheld": "Mode portable",
++        "Upscaling": "Mise à l'échelle", "Standard": "Standard",
++        "Uses more GPU time and can increase heat.": "Sollicite davantage le processeur graphique et peut faire chauffer l'appareil.",
++        "Game's upscaler": "Mise à l'échelle du jeu", "Game's own": "Celle du jeu",
++        "Game language": "Langue du jeu",
++        "American English": "Anglais (États-Unis)", "British English": "Anglais (Royaume-Uni)", "Japanese": "Japonais", "French": "Français", "German": "Allemand",
++        "Latin American Spanish": "Espagnol (Amérique latine)", "Spanish": "Espagnol", "Italian": "Italien", "Dutch": "Néerlandais", "Canadian French": "Français (Canada)",
++        "Portuguese": "Portugais", "Russian": "Russe", "Korean": "Coréen", "Traditional Chinese": "Chinois traditionnel", "Simplified Chinese": "Chinois simplifié",
++        "Brazilian Portuguese": "Portugais (Brésil)", "Polish": "Polonais", "Thai": "Thaï",
++        "This game's files do not list its languages, so some of these may not be in the game. It may then show another one.":
++            "Les fichiers de ce jeu n'indiquent pas ses langues : certaines de celles-ci peuvent manquer, le jeu en affiche alors une autre.",
++        "Display mode": "Affichage", "Window": "Fenêtre", "Fullscreen": "Plein écran",
++        "Picture": "Image", "Fit": "Ajuster", "Fill": "Remplir",
++        "Fill crops the game's 16:9 picture to cover the screen. Health bars, subtitles or maps near the edges can be cut off. A full-screen picture without cropping needs a patch for each game.":
++            "Ajuster montre toute l'image 16:9 du jeu. Remplir la recadre pour couvrir l'écran : les jauges, sous-titres ou cartes près des bords peuvent alors être coupés. Une image plein écran sans recadrage demande un correctif propre à chaque jeu.",   // the row's one note, shown whatever is picked: it names both choices
++        "Rotation": "Rotation", "Automatic": "Automatique", "Landscape": "Paysage", "Portrait": "Portrait",
++        "Frame-rate counter": "Compteur d'images/s",   // short: one line in the in-game menu on an iPhone
++        "Touch feedback": "Retour haptique",
++        "Game rumble": "Vibrations du jeu",
++        "Rumble strength": "Force des vibrations",
++        "Rumble cutoff": "Seuil des vibrations",
++        "Press a button to join": "Joueur attribué au premier appui",   // DM_PAD_PRESS_TO_JOIN: a controller becomes a player (the lowest free) at its first button press
++        "Switch 2 controllers": "Manettes Switch 2",
++        "Microphone": "Micro", "Microphone gain": "Gain du micro",
++        "Picture shape": "Format de l'image", "Match screen": "Comme l'écran", "iPhone Duo screen (1.43:1)": "Écran de l'iPhone Duo (1,43:1)", "16:9 (Switch)": "16:9 (Switch)",
++        "Taller shapes render more pixels and can increase GPU time and heat.":
++            "Les formats plus hauts calculent plus de pixels : le processeur graphique travaille davantage et l'appareil peut chauffer.",
++        "Frame buffering": "Mise en mémoire tampon des images", "Up to one frame more display latency.": "Jusqu'à une image de latence d'affichage en plus.",
++        "Metal 4 pipelines": "Pipelines Metal 4", "Keeps a pipeline archive; uses more memory.": "Garde une archive des pipelines ; utilise plus de mémoire.",
++        "Pipeline prebuild": "Préparation des pipelines", "The first start waits a few minutes for it, once.": "Le premier lancement l'attend quelques minutes, une seule fois.",
++        "Encode thread": "Fil d'encodage",
++        "Hold frames when late": "Retenir les images en retard",
++        "Performance HUD": "Indicateurs de performances",
++        // the start screen (Launcher.swift, LauncherRow.swift)
++        "Play": "Jouer",
++        "Version": "Version",
++        "Reset to tested defaults": "Revenir aux réglages testés",
++        "Brings back all settings this game was tested with.": "Rétablit tous les réglages avec lesquels ce jeu a été testé.",
++        "Memory available": "Mémoire disponible",
++        "Checking the cloud save…": "Vérification de la sauvegarde iCloud…",
++        "Play Without It": "Jouer sans elle",
++        "Set at launch": "Défini au lancement", "Set by an env file": "Défini par un fichier env",
++        "Cloud saves": "Sauvegardes iCloud", "Off": "Désactivées",
++        "Choose a folder in iCloud Drive…": "Choisir un dossier dans iCloud Drive…",
++        "Choose a different folder…": "Choisir un autre dossier…",
++        "Saved. The game uses this folder when you press Play.": "Enregistré. Le jeu utilisera ce dossier quand vous appuierez sur Jouer.",
++        "That folder could not be remembered — try a different one.": "Ce dossier n'a pas pu être retenu : essayez-en un autre.",
++        "Turn off cloud saves": "Désactiver les sauvegardes iCloud",
++        "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.":
++            "Choisissez un dossier dans iCloud Drive, et le même dans les sauvegardes iCloud de l'app Mac. La sauvegarde est récupérée au lancement du jeu et envoyée après chaque sauvegarde ; avant d'être remplacée, une sauvegarde est copiée dans un dossier de secours à côté d'elle (les 10 dernières copies sont gardées).",
++        "The folder you chose before is no longer readable. Please choose it again.": "Le dossier choisi auparavant n'est plus lisible. Choisissez-le de nouveau.",
++        "Cancel": "Annuler", "Try Again": "Réessayer",
++        "Play This iPhone's Save": "Jouer la sauvegarde de cet iPhone", "Play Without Sending": "Jouer sans envoyer",
++    ]
++}
++
+ // The Frame rate row offers 40 and 120 only where the screen shows 120 Hz: on an iPhone or iPad the host's reading of the game's screen (front_ios.m front_screen_max_fps:
+ // 60 on a screen below 120 Hz and in Low Power Mode, where the host holds 30 or 60 anyway, hle_nvn.c fps40_refused / high_cap_tick). The value in use stays listed, so a
+ // choice made on another screen is not dropped. The Mac app's window keeps every option: its display can change under the window
+diff --git a/dm/ios/Sources/SaveSyncReport.swift b/dm/ios/Sources/SaveSyncReport.swift
+index e8d6d61..e15eaab 100644
+--- a/dm/ios/Sources/SaveSyncReport.swift
++++ b/dm/ios/Sources/SaveSyncReport.swift
+@@ -48,41 +48,74 @@ struct SaveSyncReport {
+     var localChoice: String { "local:" + (cloudHash.isEmpty ? "none" : cloudHash) }
+     var cloudChoice: String { "cloud:" + cloudHash }
+ 
++    // The texts follow the game language as the launcher's do (DmText, LauncherSettings.swift): French in a French build, English otherwise. They are sentences built
++    // around the device's name, the date and the size, so each has its French form here rather than a line in DmText's table; dates and sizes take the same language
++    private static var french: Bool { DmText.isFrench }
++    private static let nb = "\u{00A0}"   // French puts a no-break space before : and ?
++
+     private static func when(_ d: Date) -> String {
+         let f = DateFormatter()
++        f.locale = DmText.locale
+         f.doesRelativeDateFormatting = true
+         f.dateStyle = .short
+         f.timeStyle = .short
+         return f.string(from: d)
+     }
+-    private static func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
++    private static func size(_ n: Int64) -> String { DmText.bytes(n) }
++    /// French: "cet iPhone", "cet iPad", "ce Mac" (cet before a vowel)
++    private static func this(_ here: String) -> String { (here.first.map { "aeiouyAEIOUYéÉ".contains($0) } ?? false ? "cet " : "ce ") + here }
+ 
+     /// The device the cloud's save came from, by its model ("iPhone17,1", "Mac16,1")
+     var cloudDeviceKind: String {
+         if cloudDevice.hasPrefix("iPhone") { return "iPhone" }
+         if cloudDevice.hasPrefix("iPad") { return "iPad" }
+         if cloudDevice.contains("Mac") { return "Mac" }
+-        return cloudDevice.isEmpty ? "another device" : cloudDevice
++        return cloudDevice.isEmpty ? (Self.french ? "un autre appareil" : "another device") : cloudDevice
++    }
++    /// French: "de l'iPhone", "du Mac", "d'un autre appareil"
++    private var ofCloudDevice: String {
++        switch cloudDeviceKind {
++        case "iPhone", "iPad": return "de l'\(cloudDeviceKind)"
++        case "Mac": return "du Mac"
++        case "un autre appareil": return "d'un autre appareil"
++        default: return "de \(cloudDeviceKind)"
++        }
+     }
+ 
+     /// `here`: "iPhone" or "Mac"
+-    func localLabel(here: String) -> String { "This \(here)'s: \(Self.when(localSaved)), \(Self.size(localSize))" }
+-    var cloudLabel: String { "The \(cloudDeviceKind)'s in iCloud: \(Self.when(cloudSaved)), \(Self.size(cloudSize))" }
+-    static let chooseTitle = "Which save do you want to play?"
++    func localLabel(here: String) -> String {
++        Self.french ? "Celle de \(Self.this(here))\(Self.nb): \(Self.when(localSaved)), \(Self.size(localSize))"
++            : "This \(here)'s: \(Self.when(localSaved)), \(Self.size(localSize))"
++    }
++    var cloudLabel: String {
++        Self.french ? "Celle \(ofCloudDevice) dans iCloud\(Self.nb): \(Self.when(cloudSaved)), \(Self.size(cloudSize))"
++            : "The \(cloudDeviceKind)'s in iCloud: \(Self.when(cloudSaved)), \(Self.size(cloudSize))"
++    }
++    static var chooseTitle: String { french ? "Quelle sauvegarde voulez-vous utiliser\(nb)?" : "Which save do you want to play?" }
+     func chooseMessage(here: String) -> String {
+-        "Both this \(here)'s save and the one in iCloud changed since they were last the same. The newer one is not always the one with more progress: "
+-            + "a new game saved a minute later is newer. The one you don't pick is kept in the save's backups folder."
++        Self.french
++            ? "La sauvegarde de \(Self.this(here)) et celle d'iCloud ont toutes deux changé depuis la dernière fois qu'elles étaient identiques. La plus récente n'est pas "
++                + "toujours la plus avancée\(Self.nb): une nouvelle partie enregistrée une minute plus tard est plus récente. Celle que vous ne choisissez pas est gardée "
++                + "dans le dossier de secours de la sauvegarde."
++            : "Both this \(here)'s save and the one in iCloud changed since they were last the same. The newer one is not always the one with more progress: "
++                + "a new game saved a minute later is newer. The one you don't pick is kept in the save's backups folder."
+     }
+-    static let missingTitle = "No cloud save found"
++    static var missingTitle: String { french ? "Aucune sauvegarde dans iCloud" : "No cloud save found" }
+     /// Short: on a landscape iPhone the dialog is a popover, and a longer text pushed the buttons out of view
+     func missingMessage(here: String) -> String {
+-        "This \(here) synced a save here before, but iCloud shows none now: not listed yet (often after choosing the folder again), or removed. "
+-            + "Sending replaces any save iCloud has not shown yet."
++        Self.french
++            ? "\(Self.this(here).prefix(1).uppercased() + Self.this(here).dropFirst()) a déjà synchronisé une sauvegarde ici, mais iCloud n'en montre aucune\(Self.nb): "
++                + "pas encore listée (souvent après avoir choisi de nouveau le dossier), ou supprimée. L'envoi remplace toute sauvegarde qu'iCloud n'a pas encore montrée."
++            : "This \(here) synced a save here before, but iCloud shows none now: not listed yet (often after choosing the folder again), or removed. "
++                + "Sending replaces any save iCloud has not shown yet."
+     }
+-    func sendLabel(here: String) -> String { "Send This \(here)'s Save" }
+-    static let unreadableTitle = "The cloud save didn't come"
++    func sendLabel(here: String) -> String { Self.french ? "Envoyer la sauvegarde de \(Self.this(here))" : "Send This \(here)'s Save" }
++    static var unreadableTitle: String { french ? "La sauvegarde iCloud n'est pas arrivée" : "The cloud save didn't come" }
+     func unreadableMessage(here: String) -> String {
+-        "iCloud didn't deliver this game's save in \(Self.waitMs / 1000) seconds. If you play this \(here)'s save now, it is not sent to iCloud "
+-            + "until it has been compared with the cloud's at a later start."
++        Self.french
++            ? "iCloud n'a pas fourni la sauvegarde de ce jeu en \(Self.waitMs / 1000)\(Self.nb)secondes. Si vous jouez maintenant la sauvegarde de \(Self.this(here)), "
++                + "elle ne sera envoyée sur iCloud qu'après avoir été comparée à celle d'iCloud lors d'un prochain lancement."
++            : "iCloud didn't deliver this game's save in \(Self.waitMs / 1000) seconds. If you play this \(here)'s save now, it is not sent to iCloud "
++                + "until it has been compared with the cloud's at a later start."
+     }
+ }
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index c6b0de3..b959189 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -616,8 +616,20 @@ void front_ios_audio_session(void) {
+ // Real audio output is suspended (the silent sink paces the game) while the app is in the background or another audio session has interrupted ours (Siri, an alarm, a call).
+ // Without the interruption observer the AudioUnits stayed "started" while iOS no longer called them, and a game waiting for its buffers back lost its sound until restart.
+ // All of this runs on the main queue, like the scene callbacks
+-static int g_audio_bg, g_audio_intr;
+-static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
++static int g_audio_bg, g_audio_intr, g_audio_menu;
++static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr || g_audio_menu); }
++// The in-game menu pauses the game while it is on screen (DmGamepad.m DmMenuButton, which calls this as the menu shows and as it ends, however it ends): the guest clock
++// freezes for a reason of its own (5: the game's threads that read the clock wait, hle_os.c GFZ_WAIT_MASK, as in the background), the sound is suspended with the background's
++// and an interruption's (one level: front_ios_audio_apply), and the picture is left as it is (no dm_gfx_suspend: the last frame stays under the menu). A level, not a count:
++// a second open or close changes nothing, so an end without its start (or the reverse) cannot leave the game paused or a freeze unmatched. Main queue
++void front_ios_menu_pause(int on) {
++    on = on != 0;
++    if (on == g_audio_menu) return;
++    g_audio_menu = on;
++    guest_clock_freeze_for(5, on);
++    front_ios_audio_apply();
++    LOG("front end: in-game menu %s: game %s", on ? "open" : "closed", on ? "paused (clock frozen, sound suspended)" : "resumed");
++}
+ static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
+     if (previous.count != current.count) return NO;
+     for (NSUInteger i = 0; i < current.count; i++) {

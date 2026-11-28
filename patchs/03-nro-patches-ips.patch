@@ -1,0 +1,87 @@
+# Variable DM_NRO_PATCHES : patchs IPS (ou IPS32) appliqués aux modules NRO pendant la construction.
+# dm/tools/nro_collect.py : DM_NRO_PATCHES=<dossier>[:<dossier>…], au format nro_patches d'Atmosphère (<mod>/<build ID>.ips, ou les
+# .ips directement). Chaque NRO reçoit les fichiers nommés d'après son build ID, décalages comptés depuis le début du NRO comme le fait
+# le ro d'Atmosphère. L'hôte retrouve un NRO par le SHA-256 du fichier que le jeu lit (hle_ro.c) : on patche la copie réécrite et on
+# garde l'empreinte d'origine.
+# scripts/build_ipa_from_nsp.py : les .ips entrent dans la clé de réutilisation de la collecte des NRO.
+# Sans la variable, rien ne change. Ce dépôt ne fournit aucun fichier .ips.
+# Dépendances : aucune.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/tools/nro_collect.py b/dm/tools/nro_collect.py
+index f7d2335..4ce067c 100644
+--- a/dm/tools/nro_collect.py
++++ b/dm/tools/nro_collect.py
+@@ -91,6 +91,42 @@ def online_sdk(body):   # the online SDK an NRO is (by its exports), or None
+     return next((what for sym, what in ONLINE_SDKS.items() if sym in names), None)
+ 
+ 
++def ips_records(d):   # (offset, bytes) of an IPS or IPS32 file (Atmosphère's exefs_patches / nro_patches format)
++    big = d[:5] == b'IPS32'
++    if not big and d[:5] != b'PATCH': raise ValueError('not an IPS file')
++    p, out = 5, []
++    while True:
++        if big and d[p:p + 4] == b'EEOF': return out
++        if not big and d[p:p + 3] == b'EOF' and p + 3 >= len(d): return out
++        w = 4 if big else 3; off = int.from_bytes(d[p:p + w], 'big'); p += w
++        n = int.from_bytes(d[p:p + 2], 'big'); p += 2
++        if n == 0: n = int.from_bytes(d[p:p + 2], 'big'); out.append((off, bytes([d[p + 2]]) * n)); p += 3
++        else: out.append((off, d[p:p + n])); p += n
++
++
++def nro_patches(dirs):   # {build ID prefix (upper hex): [IPS file]} from Atmosphère nro_patches folders (DM_NRO_PATCHES, ':'-separated; each holds <mod>/<build ID>.ips or the .ips themselves)
++    out = {}
++    for d in [x for x in (dirs or '').split(':') if x]:
++        for dp, _, fs in os.walk(d):
++            for f in sorted(fs):
++                if f.lower().endswith('.ips'): out.setdefault(f[:-4].upper(), []).append(os.path.join(dp, f))
++    return out
++
++
++def apply_nro_patches(body, patches, label):   # the NRO's bytes with the IPS files named after its build ID (header +0x40) applied, offsets from the NRO's start as Atmosphère's ro does
++    bid = body[0x40:0x60].hex().upper()
++    files = [f for k, fl in patches.items() if bid.startswith(k) for f in fl]
++    if not files: return body
++    b = bytearray(body)
++    for f in files:
++        recs = ips_records(open(f, 'rb').read())
++        for off, data in recs:
++            if off < 0x80 or off + len(data) > len(b): raise SystemExit(f'[RED] {f}: record at {off:#x} outside {label} or over its header')
++            b[off:off + len(data)] = data
++        print(f'{label}: applied {os.path.basename(f)} ({len(recs)} records, build ID {bid[:32]})')
++    return bytes(b)
++
++
+ def main():
+     args = [a for a in sys.argv[1:] if a != '--missing-ok']; missing_ok = len(args) != len(sys.argv) - 1
+     romfs, out = args[0], args[1]
+@@ -143,13 +179,14 @@ def main():
+                 for h, path, off, how, body in r:
+                     found.setdefault(h, (f'{os.path.relpath(path, romfs)}+{off:#x}', how, body))
+     rows, i, refused = [], 0, 0
++    patches = nro_patches(os.environ.get('DM_NRO_PATCHES'))   # the host finds an NRO by the hash of the file the game reads (hle_ro.c): patch the copy that is rewritten, keep the original hash
+     for h in sorted(found):
+         where, how, body = found[h]
+         what = online_sdk(body)
+         if what:   # listed, not written: the host refuses to load it (hle_ro.c)
+             rows.append(f'refused\t{h.hex()}\t{len(body)}\t{want[h]}\t{how} {where} ({what})'); refused += 1; continue
+         name = f'nro{i}'; i += 1
+-        open(os.path.join(out, name + '.nro'), 'wb').write(body)
++        open(os.path.join(out, name + '.nro'), 'wb').write(apply_nro_patches(body, patches, f'{name} ({where})') if patches else body)
+         rows.append(f'{name}\t{h.hex()}\t{len(body)}\t{want[h]}\t{how} {where}')
+     if refused: print(f'{refused} NRO(s) of an online SDK refused, not rewritten (listed as refused in nro.tsv)')
+     open(os.path.join(out, 'nro.tsv'), 'w').write('# name\tsha256\tsize\tnrr\twhere\n' + '\n'.join(rows) + '\n')
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 138ccc8..112f968 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -1719,7 +1719,8 @@ def collect_nros(py, repo, romfs, dst, env, logs):
+     if not nrrs:
+         rmtree(dst); rmtree(kf)   # an update can remove its NRRs: do not carry the previous manifest into the rewrite
+         return {}
+-    key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py')]), ('tree', romfs))
++    ips = sorted(p for d in (env or os.environ).get('DM_NRO_PATCHES', '').split(':') if d for p in Path(d).rglob('*') if p.suffix.lower() == '.ips')   # Atmosphère nro_patches applied by nro_collect.py
++    key = fingerprint(('files', nrrs + ips + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py')]), ('tree', romfs))
+     if not ((dst / 'nro.tsv').is_file() and reused(kf, key) is not None):
+         tmp = dst.with_name(dst.name + '.partial'); rmtree(tmp)
+         PROG.set(step=f'finding the NROs {len(nrrs)} NRR files register')

@@ -1,0 +1,45 @@
+# 12 - Overdrive de Lulu : rotation du stick suivie au doigt
+# S'applique apres 05 et 11. Pour l'Overdrive de Lulu, l'hote additionne la rotation de la
+# direction de deplacement du doigt (independante du centre du cercle) et fait avancer le
+# stick du jeu d'un quart de tour a la fois. Raison : le jeu reduit le stick a quatre directions
+# sans zone morte, et un cercle brouillon ou decentre ne comptait presque aucun tour.
+# Verifie par simulation hors jeu (cercles propre, tremblant, decentre) ; pas encore dans le jeu.
+diff --git a/dm/host/hle_ffx_touch.c b/dm/host/hle_ffx_touch.c
+index 7d3aa0e..cef50b6 100644
+--- a/dm/host/hle_ffx_touch.c
++++ b/dm/host/hle_ffx_touch.c
+@@ -672,8 +672,33 @@ void dm_ffx_key(uint32_t key, int down) {
+ void dm_ffx_stick(float x, float y) {
+     pthread_mutex_lock(&g_pub); g_lx = (int32_t)lrintf(x * 32767); g_ly = (int32_t)lrintf(y * 32767); publish(); pthread_mutex_unlock(&g_pub);
+ }
++// Lulu's stick. The game reduces the stick to four directions with no dead zone and counts a turn only when four quarter turns follow one another cleanly
++// (as measured in play). A finger turning on glass wavers on the diagonals and its circle is never centred on the stick: a first real try
++// counted one turn for several, and a first filter (version 9.5: a direction only within 30 degrees of its axis) counted 5 of 5 on a clean circle on the test
++// phone but 1 of 5 on an off-centre one, whose path near the middle jumped over a direction. So the host follows the ANGLE THE FINGER HAS TRAVELLED round the
++// stick's centre... no: round its OWN path. The host follows how far the finger's direction of travel has turned (a circle turns it by 360 degrees wherever its
++// centre is; steps of the finger under 0.12 of the stick's radius are not looked at, and a sudden about-turn is not a turn) and hands the game one of the four
++// directions at full tilt, one quarter turn at a time: the next one once the travel is 15 degrees past the diagonal, never two at once (a direction is never
++// jumped over), and going back needs the same margin the other way. The first direction is the one the finger lands on
++static float od_ax, od_ay, od_prev_h, od_acc; static int od_has, od_head, od_q;
++static int od_stick_step(float x, float y) {   // -> 0 right, 1 up, 2 left, 3 down; -1 released
++    if (x == 0 && y == 0) { od_has = 0; return -1; }
++    if (!od_has) { od_has = 1; od_head = 0; od_ax = x; od_ay = y; od_acc = atan2f(y, x) * 57.29578f; od_q = (int)lroundf(od_acc / 90.0f); }
++    else if (hypotf(x - od_ax, y - od_ay) >= 0.12f) {
++        float h = atan2f(y - od_ay, x - od_ax) * 57.29578f; od_ax = x; od_ay = y;
++        if (od_head) { float d = h - od_prev_h; if (d > 180) d -= 360; if (d < -180) d += 360; if (fabsf(d) <= 120) od_acc += d; }
++        od_head = 1; od_prev_h = h;
++    }
++    float t = od_acc / 90.0f;
++    if (t > (float)od_q + 0.667f) od_q++; else if (t < (float)od_q - 0.667f) od_q--;
++    return ((od_q % 4) + 4) % 4;
++}
+ void dm_ffx_od_stick(float x, float y) {
+-    pthread_mutex_lock(&g_pub); g_rx = g_lx = (int32_t)lrintf(x * 32767); g_ry = g_ly = (int32_t)lrintf(y * 32767); publish(); pthread_mutex_unlock(&g_pub);
++    static const int dx[4] = {1, 0, -1, 0}, dy[4] = {0, 1, 0, -1};
++    pthread_mutex_lock(&g_pub);
++    int d = od_stick_step(x, y);
++    g_rx = g_lx = d < 0 ? 0 : dx[d] * 32767; g_ry = g_ly = d < 0 ? 0 : dy[d] * 32767;
++    publish(); pthread_mutex_unlock(&g_pub);
+ }
+ // The game keeps its key bindings in save:/GameSettings (a text file; "ffxKeyBinding=" and 81 numbers), and its pause menu changes them. The 19th to 23rd
+ // numbers are the pad's five main buttons (12,13,11,14,15 as the game writes them at first). On one device they had become 13,12,15,14,11 (confirm and

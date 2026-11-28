@@ -1,0 +1,91 @@
+# Parade aux redémarrages du GPU par iOS (dm/gfx/nvn/nvn_mtl.m).
+# Quand le système redémarre le GPU, les command buffers en vol reviennent avec kIOGPUCommandBufferCallbackErrorInnocentVictim et
+# leur travail est perdu ; l'image suivante était quand même affichée (image périmée ou à moitié dessinée pendant une image).
+# Chaque command buffer rejeté note l'intervalle entre son envoi et le retour de son erreur ; une image mise en file pendant cet
+# intervalle n'est pas présentée, la précédente reste une image de plus. Ligne [RED] « GPU restart by the system » au journal.
+# Active par défaut pour TOUS les jeux ; DM_NVN_VICTIM_HIDE=0 la coupe.
+# Honnêtement : cette parade n'a jamais été mesurée ni observée à l'œil. Pendant les essais de la version qui l'embarque, le journal
+# n'a montré aucun redémarrage du GPU : elle n'a pas eu l'occasion d'agir devant un témoin.
+# Dépendances : aucune.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 9d27f8b..d34950d 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2928,6 +2928,34 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
+     }
+     atomic_fetch_sub(&g_gpu[k].pending, 1);
+ }
++// A GPU restart by the system (the command buffers in flight come back with kIOGPUCommandBufferCallbackErrorInnocentVictim: FINAL FANTASY X on the iPhone, some 1.5 a
++// minute on a foldable, with gpuEvent reports "DSF Pause Timeout" that name no culprit) throws away the work of the frame being drawn, and the present that followed still
++// showed its window texture: for one frame the screen had the picture of three frames before, or half a picture (the flicker seen in battles). Each failed command buffer
++// notes the span from its commit to the return of its error; a present whose frame was queued in such a span is not shown, so the frame before stays on screen one frame
++// longer. Media time (CACurrentMediaTime), as the present queue's t_in
++enum { VICTIM_N = 8 };
++static struct { double t0, t1; } g_victim[VICTIM_N]; static unsigned g_victim_w; static pthread_mutex_t g_victim_mu = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic uint64_t g_victim_n, g_victim_hidden;
++static void victim_note(double t_commit, NSError *e, const char *what, uint64_t fence) {
++    if (![e.description containsString:@"InnocentVictim"]) return;
++    double now = CACurrentMediaTime();
++    pthread_mutex_lock(&g_victim_mu); g_victim[g_victim_w++ % VICTIM_N].t0 = t_commit; g_victim[(g_victim_w - 1) % VICTIM_N].t1 = now; pthread_mutex_unlock(&g_victim_mu);
++    uint64_t n = atomic_fetch_add(&g_victim_n, 1) + 1;
++    time_t w = time(NULL); struct tm tmv; localtime_r(&w, &tmv);
++    if (n <= 400) MLOG("[RED] GPU restart by the system #%llu at %02d:%02d:%02d: %s of fence %llu thrown away, its error back %.0f ms after its commit; frame %llu",
++                       (unsigned long long)n, tmv.tm_hour, tmv.tm_min, tmv.tm_sec, what, (unsigned long long)fence, (now - t_commit) * 1000.0, (unsigned long long)atomic_load(&g_cur_frame));
++}
++// A frame queued for the screen at t_in: was its drawing in flight when the GPU restarted? Its last command buffer was committed just before t_in; a segment of it, earlier
++static int victim_frame(double t_in) {
++    static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_VICTIM_HIDE"); on = !e || atoi(e); }
++    if (!on || !atomic_load(&g_victim_n)) return 0;
++    int bad = 0;
++    pthread_mutex_lock(&g_victim_mu);
++    for (int i = 0; i < VICTIM_N; i++) if (g_victim[i].t1 > 0 && t_in >= g_victim[i].t0 - 0.002 && t_in <= g_victim[i].t1 + 0.040) bad = 1;
++    pthread_mutex_unlock(&g_victim_mu);
++    if (bad) { uint64_t n = atomic_fetch_add(&g_victim_hidden, 1) + 1; if (n <= 400) MLOG("GPU restart: the frame queued then is not shown, the one before stays (%llu so far)", (unsigned long long)n); }
++    return bad;
++}
+ static void gpu_tag_f(id<MTLCommandBuffer> cb, uint64_t f) { gpu_tag_begin(f); [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_tag_done(f, c.GPUStartTime, c.GPUEndTime); }]; }
+ void gpu_tag(id<MTLCommandBuffer> cb) { gpu_tag_f(cb, atomic_load(&g_cur_frame)); }
+ double mtl_gpu_ms(uint64_t f) {
+@@ -3087,8 +3115,10 @@ uint64_t mtl_sub_commit(void) {
+     pr->n = n; pr->ops = ops; pr->sc = sc; pr->seg_last = seg_last; pr->t_commit = guest_ns(); pr->t_ready = g_sub_ready; g_sub_ready = 0; atomic_store(&pr->claimed, 0); atomic_store(&pr->fence, fence);
+     pthread_mutex_unlock(&g_post_mu);
+     int lost_test = gpu_lost_test();
++    double victim_t0 = CACurrentMediaTime();
+     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
+         gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
++        if (cb.error) victim_note(victim_t0, cb.error, "the last command buffer", fence);
+         if (ws_on()) ws_fb(fence, cb.GPUEndTime);
+         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
+         if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
+@@ -19301,9 +19331,11 @@ static void sub_cut(void) {
+     cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1; cbs_fly_put(cbs_fence, cbs);
+     DmCommitFB *o = [DmCommitFB new];
+     atomic_fetch_add(&g_seg_inflight, 1);
++    double victim_t0 = CACurrentMediaTime();
+     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
+         atomic_fetch_sub(&g_seg_inflight, 1);
+         gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
++        if (cb.error) victim_note(victim_t0, cb.error, "a segment", cbs_fence);
+         if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
+         if (cb.error) { atomic_store(&g_last_commit_error, 1); static int k; if (k++ < 8) MLOG("[RED] segment command buffer execution error: %s", cb.error.description.UTF8String); res_top_once(cb.error); }
+         char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, cb.error, where);
+@@ -20908,7 +20940,7 @@ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayL
+     int submitted;
+     ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
+     @autoreleasepool {
+-        submitted = !atomic_load(&g_present_suspended) && present_now(&it.t, it.period, it.frame, ticket, it.crop, it.ev_val, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0);
++        submitted = !atomic_load(&g_present_suspended) && !victim_frame(it.t_in) && present_now(&it.t, it.period, it.frame, ticket, it.crop, it.ev_val, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0);
+         mtl_tex_unpin(it.t.serial);
+     }
+     g_link_latch_health.prev = submitted && latched_now;
+@@ -21120,7 +21152,7 @@ static void present_suspend_wait(void) {
+         int submitted;
+         ext_wait(it.ev_val); snap_commit_wait(it.snap_v); sub_commit_wait(it.sub_v);
+         @autoreleasepool {
+-            submitted = !atomic_load(&g_present_suspended) && present_now(&it.t, it.period, it.frame, ticket, it.crop, it.ev_val, nil, 0, 0);
++            submitted = !atomic_load(&g_present_suspended) && !victim_frame(it.t_in) && present_now(&it.t, it.period, it.frame, ticket, it.crop, it.ev_val, nil, 0, 0);
+             mtl_tex_unpin(it.t.serial);
+         }
+         pthread_mutex_lock(&g_pq_mu);

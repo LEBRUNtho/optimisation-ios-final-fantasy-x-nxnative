@@ -1,0 +1,2160 @@
+# Manette tactile de FINAL FANTASY X, son interface avec l'hôte, commandes des Overdrive, remise des touches par défaut.
+# Pour 0100B3600AE9A000 et 0100BC300CB48000 seulement (ffxZones dans DmGamepad.m, export toBtlWin côté hôte).
+# dm/ios/Sources/DmGamepad.m : dans la disposition Tap, manette complète nommée en français selon ce que montre le jeu (terrain,
+#   menu, combat) : stick ou croix, Valider / Action, Retour, Menu, Pause, Relève, Défense, tiroir « ••• », commandes d'Overdrive
+#   (Auron, Lulu, Tidus, Wakka), dispositions iPhone, iPhone Duo et iPad ; lune près de la roue quand les combats aléatoires sont coupés.
+# dm/host/hle_ffx_touch.c (nouveau) : lit l'état du jeu (contexte terrain / menu / combat, main pointée des menus par trois cases
+#   PLT, saisies d'Overdrive, combats aléatoires) et appuie sur ses touches ; dm_ffx_settings remet les cinq touches principales
+#   par défaut dans save:/GameSettings au montage de la sauvegarde.
+#   Ce fichier contient aussi une ANCIENNE couche « toucher les lignes des menus et les cibles » (gestes sur l'image), ABANDONNÉE :
+#   ce n'est pas une fonction proposée. Elle n'est plus utilisée quand la manette complète est affichée, mais l'hôte y retombe quand
+#   elle ne l'est pas (disposition 2D ou 3D, manette physique branchée). Elle est laissée telle quelle pour que l'arbre reste
+#   identique à l'état testé. DM_FFX_TOUCH=0 coupe tout le fichier.
+#   Le fichier passe aussi tout seul le lanceur de la collection s'il apparaît (DM_FFX_LAUNCHER=1 le laisse au joueur).
+# dm/host/hle_touch.c, loader.c, hle_hid.c, hle_fs.c : crochets vers hle_ffx_touch.c ; commande DM_CTL « drag » pour les essais.
+# dm/games/game.py : pad_layout touch accepté sans op_mode handheld pour ces deux ID.
+# Dépendances : aucune pour s'appliquer ; c'est ce patch qui rend le profil du patch 00 acceptable pour game.py.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/games/game.py b/dm/games/game.py
+index bec46b5..8682384 100644
+--- a/dm/games/game.py
++++ b/dm/games/game.py
+@@ -215,7 +215,7 @@ def header_one(g):
+     if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
+     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
+     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
+-    if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
++    if pl == 'touch' and om != 'handheld' and g.id not in ('0100B3600AE9A000', '0100BC300CB48000'): sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
+     pm = g.get('perf_mode', 'follow')   # the performance mode reported (hle_oe.c): follow = the operation mode's (Boost docked, Normal handheld), boost = Boost always
+     if pm not in ('follow', 'boost'): sys.exit(f'{g.id}: perf_mode must be follow or boost: {pm}')
+     dmo = g.get('depth_mode', 'gl')   # the NVN depth mode the game sets, for the pipeline archive made offline (dm/gfx/tools/pso_offline.py; the host follows the game at run time): gl / zero
+diff --git a/dm/host/hle_ffx_touch.c b/dm/host/hle_ffx_touch.c
+new file mode 100644
+index 0000000..af77fde
+--- /dev/null
++++ b/dm/host/hle_ffx_touch.c
+@@ -0,0 +1,750 @@
++// FINAL FANTASY X (Virtuos Switch port, ffx_phyreApp NRO): battle commands and targets by touch. Local addition, not upstream.
++// The game reads no touch in its battle menus (its TouchManager serves only the quick recovery / quick config menus), so the host does it from outside, reading the
++// game's state and pressing its buttons: the game's own code makes every change.
++// · toBtlWin (an exported data symbol) is 8 windows of 0x130 bytes. Of a window: +1 state (4 = waiting for the pad), +2 type (1 = the target cursor, no list),
++//   +0xb the list level, +0xe + 2 × level the cursor's index in the list, +0x28 the number of entries, +0x3c columns, +0x3e visible rows, +0x44 the index of the
++//   first visible entry, +0x70 four floats x0 y0 x1 y1 in the game's UI space. A tap on an entry presses the D-pad until the cursor is on it, then A.
++// · toTarget: +0xa8 the bit mask of the fighters under the target cursor (bit = fighter number). The fighters are 0xfd0 bytes each
++//   behind the pointer 0x20 after delayToHideCh; of a fighter: +0x14 in the battle, +0xf50 / +0xf54 its place on screen in a 512 × 416 space (MsCalcCursorPos,
++//   every frame). A tap near a fighter moves the target cursor until it is on that fighter, then A.
++// · Everywhere else in the collection (its launcher, the field, the menus, X-2), touch gestures stand in for the pad, so the Tap layout needs no drawn controller:
++//   a finger dragged from where it landed is the left stick (full tilt at STICK_REACH of the picture's height); a tap is A, but not while a battle list or the
++//   target cursor waits (a stray tap must not confirm an action: there a tap counts only on an entry or a fighter); a second finger while one drags holds A;
++//   four small zones at the picture's edges hold X (menu), B (cancel, walk), L (party) and + while touched. DmGamepad.m draws their labels in the Tap layout.
++// On for this collection (a module exports toBtlWin); DM_FFX_TOUCH=0 turns it off, as every touch then goes to the game as before.
++#include "dm.h"
++#include "front.h"
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++void dm_script_state(uint64_t buttons, int32_t lx, int32_t ly);   // hle_hid.c: the scripted path of player 1
++void dm_script_state2(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   // the same with the right stick
++enum { B_A = 1 << 0, B_B = 1 << 1, B_X = 1 << 2, B_Y = 1 << 3, B_L = 1 << 6, B_R = 1 << 7, B_PLUS = 1 << 10, B_LEFT = 1 << 12, B_UP = 1 << 13, B_RIGHT = 1 << 14, B_DOWN = 1 << 15 };
++enum { WIN_N = 8, WIN_SZ = 0x130, ST_WAIT = 4, CHR_N = 31, CHR_SZ = 0xfd0 };
++#define UI_W 512.0f
++#define UI_H 416.0f
++#define UI_X_SCALE 0.002139f   // a window's normalized x = UI x × scale + offset, measured on the main window at 16:9
++#define UI_X_OFF (-0.0252f)
++#define TARGET_REACH 70.0f     // UI units around a fighter's place that still pick it
++#define ASPECT (16.0f / 9.0f)  // the picture's shape: distances below are in picture heights
++#define STICK_DEAD 0.025f      // a finger that stays within this of where it landed is a tap, not the stick
++#define STICK_REACH 0.13f      // full tilt
++#define TAP_NS 400000000ull    // a tap lifts within this
++#define MENU_STEP 0.075f       // a finger sliding over a menu: one line of the cursor for this much of the picture's height (about a line of the menus: the list follows the finger)
++// A real thumb does not land and lift at one point (on the foldable's large screen a tap smears 10 to 20 points), and a tap that had moved more than STICK_DEAD
++// was no tap: on the title nothing could be chosen, and the two lines changed places under the finger at the least slide. A tap is a touch that stays within
++// TAP_SLOP, or a brief one (TAP_QUICK_NS) within TAP_SLOP_QUICK; the stick still starts at STICK_DEAD, and a menu's lines move only from a whole MENU_STEP on
++#define TAP_SLOP 0.045f
++#define TAP_SLOP_QUICK 0.08f
++#define TAP_QUICK_NS 250000000ull
++#define ZONE_R 0.075f          // the nearest zone within this takes the finger (drawn smaller: DmGamepad.m k_ffx_zone_r)
++#define ZONE_TAP_NS 600000000ull   // a zone presses its button when the finger lifts within this without having moved: a thumb resting on the edge presses nothing
++// The zones' centres, normalized on the picture; DmGamepad.m (k_ffx_zone) draws the labels at the same places
++// Z_ENC is no button: its zone switches random encounters, by EnableBattle (1 in the file; MsBattleEncountExe starts no random battle while it is 0, and only
++// setBattleEnable writes it). Not by the PC boosters' g_encounter_level (1 = normal, 0 = none, 2 = ten times as many): PhyreScene::animate shows an icon for every
++// value but 1, and on the Switch its IconPanel has no picture, so writing 0 crashed in fiosUnifyFilename with a null name (seen on the Mac).
++#define Z_ENC (1ull << 40)
++#define Z_SCROLL (1ull << 42)   // nor this one: a battle list moved a page by a slide (the job's index is the way: 1 down, -1 up)
++#define Z_STEPS (1ull << 43)   // nor this: D-pad steps counted by a finger sliding over a menu (g_steps)
++#define Z_NONE (1ull << 44)   // nor this: a tap on a label that stands for nothing (hit_tab), taken so that it is no entry's
++#define Z_TAP (1ull << 41)   // no button either: the worker's job for a tap outside the battle lists (hand_tap)
++static const struct { float x, y; uint64_t btn; } k_zone[] = {{0.955f, 0.52f, B_X}, {0.955f, 0.66f, B_B}, {0.045f, 0.52f, B_L}, {0.045f, 0.66f, B_PLUS}, {0.955f, 0.38f, Z_ENC}};
++
++static module_t *g_ffx; static uint8_t *g_win, *g_target, *g_btl, **g_chr;
++static _Atomic int g_busy, g_job_idx, g_job_chr; static _Atomic uint64_t g_job_btn, g_queued;
++static _Atomic int g_steps, g_pend;   // steps a slide over a menu asked for (+ down); a tap that came while the worker was busy (its place is the job's)
++static int32_t *g_menu_flag;   // toMenuActiveFlag
++static _Atomic float g_job_x, g_job_y;   // a Z_TAP job's place
++static _Atomic(uint8_t *) g_job_win;
++static pthread_mutex_t g_pub = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t g_hold, g_pulse, g_front_hold; static int32_t g_lx, g_ly, g_rx, g_ry;   // g_front_hold: keys the front end's own overdrive controls hold   // held by fingers (zones, the second finger), pressed by the worker, the stick
++static void publish(void) { dm_script_state2((g_hold | g_pulse | g_front_hold) & 0xffffffffull, g_lx, g_ly, g_rx, g_ry); }
++static int32_t *g_enc;   // EnableBattle, once the module is loaded
++static uint32_t *g_active;   // toActiveBit: the mask of the character who chooses a command, 0 while nobody does
++static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
++
++// The collection, whichever of its programs runs: one of its modules exports the battle windows (loaded or not)
++static int collection(void) {
++    // A "no" holds only for the modules known when it was given: a touch that came while the pack's modules were still being registered (the phone: a finger on
++    // the glass during the start) settled it for good, and the whole session then took no touch (3 starts out of 5 on the test iPhone)
++    static int is = -1, seen = -1;
++    int nmod = g_nmod;
++    if (is <= 0 && nmod != seen) { is = 0; seen = nmod; for (int i = 0; i < nmod && !is; i++) if (g_mod[i].nro && module_sym(&g_mod[i], "toBtlWin")) is = 1;
++        if (is) LOG("ffx touch: gestures on (drag = left stick, tap = A, edge zones X / B / L / +; DM_FFX_TOUCH=0 turns them off)"); }
++    return is;
++}
++static void screens_find(module_t *m);
++static void od_find(module_t *m);
++static int found(void) {
++    if (g_ffx && atomic_load(&g_ffx->loaded)) return 1;
++    g_ffx = NULL;
++    for (int i = 0; i < g_nmod; i++) {
++        module_t *m = &g_mod[i];
++        if (!m->nro || !atomic_load(&m->loaded)) continue;
++        uint8_t *w = module_sym(m, "toBtlWin"), *t = module_sym(m, "toTarget"), *d = module_sym(m, "delayToHideCh"), *b = module_sym(m, "btl");
++        if (w && t && d && b && module_sym(m, "_TOBtlGetMainPad")) {
++            g_ffx = m; g_win = w; g_target = t; g_btl = b; g_chr = (uint8_t **)(d + 0x20); g_enc = (int32_t *)module_sym(m, "EnableBattle"); g_active = (uint32_t *)module_sym(m, "toActiveBit"); g_menu_flag = (int32_t *)module_sym(m, "toMenuActiveFlag"); od_find(m); screens_find(m);
++            LOG("ffx touch: battle windows at %p, targets at %p (%s)", (void *)w, (void *)t, m->name); return 1; }
++    }
++    return 0;
++}
++// For DmGamepad.m's label: 1 = random encounters as the game has them, 0 = none, -1 = not known (the game's module is not loaded)
++int dm_ffx_encounters(void) { return g_ffx && atomic_load(&g_ffx->loaded) && g_enc ? *g_enc != 0 : -1; }
++static int16_t rd16(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
++static int32_t rd32(const uint8_t *p) { int32_t v; memcpy(&v, p, 4); return v; }
++static int win_level(const uint8_t *w) { int l = (int8_t)w[0xb]; return l < 0 || l > 3 ? 0 : l; }
++static int win_cursor(const uint8_t *w) { return rd16(w + 0xe + 2 * win_level(w)); }
++static int win_cols(const uint8_t *w) { int c = rd16(w + 0x3c); return c < 1 || c > 8 ? 1 : c; }
++
++// The game takes a choice in the battle windows only while the battle runs (btl + 0x10 = MsBattleGetStatus = 1) and a character chooses (toActiveBit; read in
++// TOControlBtlWindow). The windows themselves do not say so: TOBtlFinishCommand leaves them as they were, in the waiting state, while the action plays, through the
++// enemies' turns, the results and the GAME OVER screen, until the next turn clears them. Taps were dropped or taken for targets there
++static int choosing(void) { return !g_active || (g_btl[0x10] == 1 && *g_active != 0); }
++enum { KIND_SWITCH = 10 };   // a window's kind (+6): the party switch that L opens. Its rectangle at +0x70 is the command list's; its cards are drawn at fixed places
++// The list entry under a touch (normalized picture coordinates), or -1; *out = its window
++static int hit_window(float nx, float ny, uint8_t **out) {
++    if (!choosing()) return -1;
++    float ux = (nx - UI_X_OFF) / UI_X_SCALE, uy = ny * UI_H;
++    for (int i = WIN_N - 1; i >= 0; i--) {   // the windows opened last lie on top
++        uint8_t *w = g_win + i * WIN_SZ;
++        if (w[1] != ST_WAIT || w[2] == 1) continue;
++        if (w[6] == KIND_SWITCH) {   // cards of 344 × 116 at x 180, y 240 + 114 × i of a 1920 × 1080 picture; nothing under it takes a tap meanwhile
++            int n = rd32(w + 0x48); float px = nx * 1920, py = ny * 1080;
++            if (n < 1 || n > 8 || px < 150 || px > 560 || py < 225 || py >= 240 + 114 * n + 15) return -1;
++            int idx = (int)((py - 240) / 114); *out = w; return idx < 0 ? 0 : idx >= n ? n - 1 : idx;
++        }
++        int n = rd32(w + 0x28), rows = rd16(w + 0x3e), cols = win_cols(w), top = rd16(w + 0x44); float r[4];
++        memcpy(r, w + 0x70, 16);
++        if (n < 1 || n > 512 || rows < 1 || rows > 16 || top < 0 || !(r[2] > r[0]) || !(r[3] > r[1])) continue;
++        float rh = (r[3] - r[1]) / rows;   // a finger is wider than the cursor: half a row above and below, and well past the sides
++        if (ux < r[0] - 24 || ux > r[2] + 24 || uy < r[1] - rh / 2 || uy >= r[3] + rh / 2) continue;
++        int row = (int)((uy - r[1]) / rh), col = (int)((ux - r[0]) / ((r[2] - r[0]) / cols));
++        if (col < 0) col = 0;
++        if (uy < r[1]) row = 0;
++        if (row >= rows) row = rows - 1;
++        if (col >= cols) col = cols - 1;
++        int idx = top + row * cols + col;
++        if (idx >= n) return -1;
++        *out = w; return idx;
++    }
++    return -1;
++}
++// The two labels round the battle's command list that stand for a key and not for an entry: "OVERDRIVE !" just above its first row (Left opens the overdrives)
++// and "SECOND" under its last row, at the right (Right turns to the second page of commands). A tap on the first was taken for the first row (Attack)
++static uint64_t hit_tab(float nx, float ny) {
++    if (!choosing()) return 0;
++    float ux = (nx - UI_X_OFF) / UI_X_SCALE, uy = ny * UI_H;
++    for (int i = WIN_N - 1; i >= 0; i--) {
++        uint8_t *w = g_win + i * WIN_SZ; float r[4];
++        if (w[1] != ST_WAIT || w[2] == 1) continue;
++        int second = w[6] == 13;   // the second page of commands (weapons, armour, flee): "PREMIER" above it goes back with Left; its foot is only a title
++        if ((w[6] != 0 && !second) || win_level(w) != 0) return 0;   // only the command list's two pages, and only while one is the list on top
++        memcpy(r, w + 0x70, 16); int rows = rd16(w + 0x3e);
++        if (rows < 1 || rows > 16 || !(r[2] > r[0]) || !(r[3] > r[1]) || ux < r[0] - 24 || ux > r[2] + 24) return 0;
++        float rh = (r[3] - r[1]) / rows;
++        if (uy >= r[1] - 0.9f * rh && uy < r[1] - 0.1f * rh) return B_LEFT;
++        if (uy > r[3] + 0.05f * rh && uy <= r[3] + 0.95f * rh) return !second && ux > (r[0] + r[2]) / 2 ? B_RIGHT : Z_NONE;   // "Commandes" at the foot's left was taken for the last row: on the second page that is Flee
++        return 0;
++    }
++    return 0;
++}
++// The target cursor waits. Its window alone does not say so: after the blow that ends a battle it stays in the waiting state through the results screens (seen
++// on the Mac: taps were ignored there and the game went no further), so a fighter under the cursor must still be in the battle
++static int target_mode(void) {
++    int win = 0; for (int i = 0; i < WIN_N; i++) { const uint8_t *w = g_win + i * WIN_SZ; if (w[1] == ST_WAIT && w[2] == 1) win = 1; }
++    return win && choosing() && *g_chr && rd32(g_target + 0xa8) != 0;
++}
++// A fighter the chosen command can take: one of the targets the game listed itself for it (toTarget: the party's side, a count at +0xac and masks from +0xb0; the
++// enemies', +0x100 and +0x104). A fighter's +0x14 only says its place is taken: it stays set on a dead enemy and on the reserves, who have a place on screen beside
++// the fighters (a tap on a dead lizard sent the cursor round for nothing)
++static int targetable(int i) {
++    int na = rd32(g_target + 0xac), ne = rd32(g_target + 0x100);
++    if (na < 0 || na > 20 || ne < 0 || ne > 20 || !(na + ne)) return 1;   // no list to go by
++    for (int k = 0; k < na; k++) if ((uint32_t)rd32(g_target + 0xb0 + 4 * k) >> i & 1) return 1;
++    for (int k = 0; k < ne; k++) if ((uint32_t)rd32(g_target + 0x104 + 4 * k) >> i & 1) return 1;
++    return 0;
++}
++// What a pick in a battle list went by, for the log: every window that waits, with its cursor, first visible entry, entries, rows and rectangle. On the phone a
++// tap on the middle row of a list shown from its second entry opened its second entry, as if the list were at its top (not explained)
++static void win_log(const uint8_t *picked, int idx, float nx, float ny) {
++    char b[600]; int m = snprintf(b, sizeof b, "ffx touch: pick at %.3f,%.3f → entry %d;", nx, ny, idx);
++    for (int i = 0; i < WIN_N && m < (int)sizeof b - 90; i++) { const uint8_t *w = g_win + i * WIN_SZ; float r[4]; memcpy(r, w + 0x70, 16);
++        if (w[1] != ST_WAIT) continue;
++        m += snprintf(b + m, sizeof b - m, " | %swin %d type %d kind %d level %d cursor %d top %d n %d/%d rows %d cols %d y %.0f-%.0f", w == picked ? "*" : "", i, w[2], w[6], win_level(w), win_cursor(w),
++                      rd16(w + 0x44), rd32(w + 0x28), rd32(w + 0x48), rd16(w + 0x3e), win_cols(w), r[1], r[3]); }
++    LOG("%s", b);
++}
++// The fighter nearest a touch while the target cursor is up, or -1
++static int hit_target(float nx, float ny) {
++    uint8_t *c = *g_chr; if (!c || !target_mode()) return -1;
++    // The nearest fighter of the cursor's side, from far: an enemy has one place only (where the game puts its arrow), and the body of a large one is well away
++    // from it. A fighter of the other side takes the tap only when the finger is right on it and much nearer than anyone of the cursor's side: the acting
++    // character stands in front of the enemies, and with "the nearest of the other side if nobody is near" a tap on a basilisk's body struck Auron
++    int enemies = (uint32_t)rd32(g_target + 0xa8) >= 1u << 20;
++    float ux = nx * UI_W, uy = ny * UI_H, best = 1e12f, best2 = 1e12f; int who = -1, who2 = -1;
++    for (int i = 0; i < CHR_N; i++) {
++        const uint8_t *p = c + (size_t)i * CHR_SZ;
++        if (!p[0x14] || !targetable(i)) continue;
++        float x = (float)rd32(p + 0xf50), y = (float)rd32(p + 0xf54);
++        if (x < 0 || x > UI_W || y < 0 || y > UI_H) continue;   // off the screen or behind the camera
++        float d = (x - ux) * (x - ux) + (y - uy) * (y - uy);
++        if ((i >= 20) == enemies) { if (d < best) { best = d; who = i; } } else if (d < best2) { best2 = d; who2 = i; }
++    }
++    float d1 = sqrtf(best), d2 = sqrtf(best2);
++    if (who2 >= 0 && d2 <= 45 && d2 < 0.5f * d1) return who2;
++    if (who >= 0 && d1 <= 160) return who;
++    return who < 0 && who2 >= 0 && d2 <= 160 ? who2 : -1;
++}
++// ---- The menus' pointing hand ----
++// Outside the battle lists, the game draws the hand that points at the current entry of nearly every menu, yes / no box and dialog choice through three of its own
++// functions, always called through the PLT: TkMn2DrawCrossCursor(type, x, y) (type 0: x, y in the 512 × 416 UI space, the fingertip, at the
++// left of the entry's text; types 4 / 5 are the battle's target cursor), TkMn2DrawCrossCmdCursor(inactive, x, y) and TkMn2DrawStatiCursor (a choice already made).
++// The loader hands their jump slots here (dm_ffx_slot, from relocate): each then points at a shim that notes the arguments in a ring and goes on to the game's
++// function. The shims use x16 / x17 only (the PLT's own scratch registers), no stack. With the hand's place known, a tap on any entry "chases" the hand to it with
++// the D-pad, then presses A, without knowing the screen.
++typedef struct { int32_t w0; float x, y; uint32_t pad[5]; } hand_ent;
++typedef struct { uint32_t n, pad[7]; hand_ent e[16]; } hand_ring;   // the shims below know this layout: n at 0, entry (n & 15) at 32 + 32 × (n & 15)
++hand_ring ffx_hand_ring0, ffx_hand_ring1, ffx_hand_ring2; void *ffx_hand_orig0, *ffx_hand_orig1, *ffx_hand_orig2;
++void ffx_hand_shim0(void); void ffx_hand_shim1(void); void ffx_hand_shim2(void);
++__asm__(".text\n.p2align 2\n"
++        ".macro FFX_HAND k\n"
++        ".globl _ffx_hand_shim\\k\n_ffx_hand_shim\\k:\n"
++        " adrp x16, _ffx_hand_ring\\k@PAGE\n add x16, x16, _ffx_hand_ring\\k@PAGEOFF\n"
++        " ldr w17, [x16]\n add w17, w17, #1\n str w17, [x16]\n and w17, w17, #15\n"
++        " lsl w17, w17, #5\n add x16, x16, x17\n"
++        " str w0, [x16, #32]\n str s0, [x16, #36]\n str s1, [x16, #40]\n"
++        " adrp x16, _ffx_hand_orig\\k@PAGE\n ldr x16, [x16, _ffx_hand_orig\\k@PAGEOFF]\n br x16\n"
++        ".endm\n"
++        "FFX_HAND 0\nFFX_HAND 1\nFFX_HAND 2\n");
++static void *launcher_skip(void *arg);
++uint64_t dm_ffx_slot(const char *name, uint64_t v) {   // loader.c relocate: a module's jump slot for `name`, bound to v
++    // The first module that is relocated (the launcher's, at the start) also starts the thread that passes the launcher
++    static _Atomic int started; if (!atomic_exchange(&started, 1)) { const char *e = getenv("DM_FFX_TOUCH"), *l = getenv("DM_FFX_LAUNCHER");
++        if ((!e || atoi(e)) && !(l && atoi(l))) { pthread_t th; if (!pthread_create(&th, NULL, launcher_skip, NULL)) pthread_detach(th); } }
++    if (!v || name[0] != 'T' || name[1] != 'k' || strncmp(name, "TkMn2Draw", 9)) return v;
++    static int on = -1; if (on < 0) { const char *e = getenv("DM_FFX_TOUCH"); on = !e || atoi(e); }
++    if (!on) return v;
++    static const char *const k_name[3] = {"TkMn2DrawCrossCursor", "TkMn2DrawCrossCmdCursor", "TkMn2DrawStatiCursor"};
++    void **orig[3] = {&ffx_hand_orig0, &ffx_hand_orig1, &ffx_hand_orig2}; void (*shim[3])(void) = {ffx_hand_shim0, ffx_hand_shim1, ffx_hand_shim2};
++    for (int k = 0; k < 3; k++) if (!strcmp(name, k_name[k])) {
++        if (*orig[k] != (void *)v) LOG("ffx touch: %s (%p) drawn through the hand's shim", name, (void *)v);
++        *orig[k] = (void *)v; return (uint64_t)shim[k];
++    }
++    return v;
++}
++// The active hands drawn in the frames that follow the call (two of the game's frames, at most half a second), in UI units; returns how many (0 = none is drawn).
++// Active: TkMn2DrawCrossCursor type 0, or TkMn2DrawCrossCmdCursor with 0 (1 is the blinking hand of a parent level). More than one can be: the main menu keeps
++// its command's hand as it is while the hand goes through the characters, so only a press tells which one the D-pad moves (hand_tap)
++enum { HAND_MAX = 6 };
++typedef struct { float x, y, w, h; } hand_pt;   // w: how far right of the fingertip a tap still is on the entry (0: HAND_TEXT_W); h: half a line's height (0: found by moving)
++// Screens that draw their cursor by other means give a hand all the same, made from their own state, so that a tap works there as
++// everywhere. Their state is static data of nro484 that no symbol names: each address is checked once against the adrp pair of an exported function that uses it,
++// and a screen whose check fails is left as it was (a tap there is A)
++static uint8_t *g_cloud_state, **g_cloud_inst, *g_menu_mask, *g_abm, *g_abm_act, *g_help;
++static uint8_t *adrp_pair(const uint8_t *pc) {   // the address an adrp and the add / ldr after it make
++    uint32_t a, b; memcpy(&a, pc, 4); memcpy(&b, pc + 4, 4);
++    if ((a & 0x9f000000) != 0x90000000) return NULL;
++    int64_t imm = (int64_t)((((a >> 5) & 0x7ffff) << 2) | ((a >> 29) & 3)); imm = (int64_t)((uint64_t)imm << 43) >> 43;
++    uint8_t *page = (uint8_t *)(((uintptr_t)pc & ~(uintptr_t)0xfff) + (uintptr_t)(imm * 4096));
++    if ((b & 0xffc00000) == 0x91000000) return page + ((b >> 10) & 0xfff);
++    if ((b & 0xffc00000) == 0xb9400000) return page + ((b >> 10) & 0xfff) * 4;
++    if ((b & 0xffc00000) == 0xf9400000) return page + ((b >> 10) & 0xfff) * 8;
++    return NULL;
++}
++static uint8_t *anchored(module_t *m, const char *what, const uint8_t *pc, uint64_t off) {
++    uint8_t *want = (uint8_t *)m->base + off, *got = pc ? adrp_pair(pc) : NULL;
++    if (got != want) { LOG("ffx touch: %s: not where this build is expected to keep it (%p, not %p), taps there stay as they were", what, (void *)got, (void *)want); return NULL; }
++    return want;
++}
++static void screens_find(module_t *m) {
++    uint8_t *f;
++    g_cloud_inst = (uint8_t **)module_sym(m, "_ZN14CloudUIManager9_instanceE");
++    g_cloud_state = (f = module_sym(m, "CloudGetMenuState")) ? anchored(m, "the save list", f, 0x3a6a5530) : NULL;
++    g_menu_mask = (f = module_sym(m, "TkMenuMainGetMenuActiveMask")) && anchored(m, "the open menus' mask", f, 0x3a2a8ed0) ? (uint8_t *)m->base + 0x3a2a8f14 : NULL;
++    g_abm = (f = module_sym(m, "eiAbmCalc")) && anchored(m, "the sphere grid's lists", f + 0x6d4, 0x3967cdc0) ? (uint8_t *)m->base + 0x3967cdd0 : NULL;
++    g_abm_act = (f = module_sym(m, "TkMenuFrameKeepAddress")) ? f + 0x365760 : NULL;
++    uint8_t **sa = (uint8_t **)module_sym(m, "sa_menu");
++    g_help = sa && sa[1] && anchored(m, "the help pages", sa[1] + 0x20, 0x39adcbd0) ? (uint8_t *)m->base + 0x39adcbd0 : NULL;
++    LOG("ffx touch: screens with their own cursor: save list %s, sphere grid %s, help %s", g_cloud_state && g_cloud_inst ? "yes" : "no", g_menu_mask && g_abm && g_abm_act ? "yes" : "no", g_menu_mask && g_help ? "yes" : "no");
++}
++static int ptr_ok(const uint8_t *p) { return (uintptr_t)p > 0x100000000ull && !((uintptr_t)p & 3); }
++#define UI_OF_NX(nx) (((nx) - UI_X_OFF) / UI_X_SCALE)
++// The collection's launcher (its own module, unloaded before a game's is loaded): MenuManager_Local::smInstance → the current page; a page of kind 2 (+0x10) is
++// the list of the five programs and the small credits line under them, the chosen one an int at +0x38
++static int launcher_hand(hand_pt *h) {
++    static module_t *lm; static uint8_t **inst; static int ng = -1;
++    if (!lm || !atomic_load(&lm->loaded)) {
++        if (lm && ng == g_nmod) { if (!atomic_load(&lm->loaded)) return 0; }
++        else { ng = g_nmod; lm = NULL; for (int i = 0; i < g_nmod && !lm; i++) if (g_mod[i].nro && (inst = (uint8_t **)module_sym(&g_mod[i], "_ZN17MenuManager_Local10smInstanceE"))) lm = &g_mod[i]; }
++        if (!lm || !atomic_load(&lm->loaded)) return 0;
++    }
++    static const float k_y[6] = {0.170f, 0.284f, 0.398f, 0.512f, 0.626f, 0.688f};
++    uint8_t *mm = *inst, *page = ptr_ok(mm) ? *(uint8_t **)mm : NULL;
++    if (!ptr_ok(page) || rd32(page + 0x10) != 2) return 0;
++    int i = rd32(page + 0x38); if (i < 0 || i > 5) return 0;
++    *h = (hand_pt){UI_OF_NX(0.10f), k_y[i] * UI_H - 7, UI_OF_NX(0.346f) - UI_OF_NX(0.10f), (i == 5 ? 0.02f : 0.045f) * UI_H}; return 1;
++}
++static int screens_hand(hand_pt *h) {
++    if (!g_ffx || !atomic_load(&g_ffx->loaded)) return launcher_hand(h);
++    if (g_cloud_state && g_cloud_inst && ptr_ok(*g_cloud_inst)) {
++        int action = rd32(g_cloud_state + 4); uint8_t *dsys = *(uint8_t **)(*g_cloud_inst + 0x18);
++        if (action == 7 && ptr_ok(dsys)) {   // the cards of Load / Save: five on screen, the framed one at rank +0xcc
++            uint8_t *l = *(uint8_t **)(dsys + 0x18); int r = ptr_ok(l) ? rd32(l + 0xcc) : -1;
++            if (r >= 0 && r < 5) { *h = (hand_pt){UI_OF_NX(0.15f), (0.228f + 0.1438f * (float)r) * UI_H - 7, UI_OF_NX(0.88f) - UI_OF_NX(0.15f), 0.07f * UI_H}; return 1; }
++        }
++        if (action == 0xa && ptr_ok(dsys)) {   // its yes / no box: the object under the key 0xa of the draw system's map (libc++: the root at +8; a node's left, right, key at +0x20, value at +0x28)
++            uint8_t *nd = *(uint8_t **)(dsys + 8), *box = NULL;
++            for (int k = 0; k < 16 && ptr_ok(nd); k++) { int key = rd32(nd + 0x20); if (key == 0xa) { box = *(uint8_t **)(nd + 0x28); break; } nd = *(uint8_t **)(nd + (key > 0xa ? 0 : 8)); }
++            if (ptr_ok(box)) { float y; memcpy(&y, box + 0x98, 4);   // the hand's y in a 1920 × 1080 picture, 24 above the middle of its line
++                if (y > 0 && y < 1080) { *h = (hand_pt){UI_OF_NX(0.47f), (y + 24) / 1080 * UI_H - 7, 80, 9}; return 1; } }
++        }
++    }
++    uint32_t mask = g_menu_mask ? (uint32_t)rd32(g_menu_mask) : 0;
++    if (mask >> 19 & 1 && g_abm && g_abm_act) {   // the sphere grid's lists: 12 windows of 0x450 bytes, the active one's number in a short
++        int act = rd16(g_abm_act); uint8_t *tab = *(uint8_t **)g_abm;
++        if (act >= 0 && act < 12 && ptr_ok(tab)) { uint8_t *w = tab + 0x450 * act; int rows = rd16(w + 0x16), cur = rd16(w + 0x18), top = rd16(w + 0x1a);
++            if (w[0x25] && rows > 0 && cur >= top && cur - top < rows) { *h = (hand_pt){(float)rd16(w + 8) + 14, (float)(rd16(w + 0xa) + 20 * (cur - top) + 8) - 7, (float)rd16(w + 0xc), 10}; return 1; } }
++    }
++    if (mask >> 11 & 1 && g_help) {   // the help pages: the current element carries its own place (the text's top left corner)
++        uint8_t *e = *(uint8_t **)(g_help + 0x90);
++        if (ptr_ok(e)) { *h = (hand_pt){(float)rd16(e + 4) - 12, (float)rd16(e + 6) + 1, 170, 0}; return 1; }
++    }
++    return 0;
++}
++static int hand_sample(hand_pt *h) {
++    hand_ring *r[2] = {&ffx_hand_ring0, &ffx_hand_ring1}; uint32_t n0[2] = {r[0]->n, r[1]->n};
++    uint64_t f0 = dm_nvn_frame_count();
++    for (int k = 0; k < 25 && dm_nvn_frame_count() < f0 + 2; k++) usleep(20000);
++    int n = 0;
++    for (int k = 0; k < 2 && (ffx_hand_orig0 || ffx_hand_orig1); k++) {
++        uint32_t n1 = r[k]->n; if (n1 - n0[k] > 16) n0[k] = n1 - 16;
++        for (uint32_t i = n0[k] + 1; i != n1 + 1; i++) { hand_ent e = r[k]->e[i & 15]; int dup = 0;
++            if (e.w0) continue;
++            for (int j = 0; j < n; j++) if (fabsf(e.x - h[j].x) <= 1 && fabsf(e.y - h[j].y) <= 1) dup = 1;
++            if (!dup && n < HAND_MAX - 1) h[n++] = (hand_pt){e.x, e.y, 0, 0}; }
++    }
++    return n + screens_hand(h + n);
++}
++static int hand_has(const hand_pt *h, int n, hand_pt p) { for (int i = 0; i < n; i++) if (fabsf(h[i].x - p.x) <= 1 && fabsf(h[i].y - p.y) <= 1) return 1; return 0; }
++static void press(uint64_t b) {
++    pthread_mutex_lock(&g_pub); g_pulse = b; publish(); pthread_mutex_unlock(&g_pub); usleep(70000);   // two of the game's 33 ms frames, so a late frame still sees it
++    pthread_mutex_lock(&g_pub); g_pulse = 0; publish(); pthread_mutex_unlock(&g_pub); usleep(80000);
++}
++// A battle list or the target cursor waits for the pad
++static int battle_waiting(void) {
++    if (!found() || !choosing()) return 0;
++    for (int i = 0; i < WIN_N; i++) if (g_win[i * WIN_SZ + 1] == ST_WAIT && g_win[i * WIN_SZ + 2] != 1) return 1;
++    return target_mode();
++}
++// A tap at (nx, ny) outside the battle lists. No hand drawn: A, as before. A hand: go to the entry under the finger and press A only once the hand is on it; a tap
++// away from every entry moves nothing that matters and confirms nothing (the third such tap in a row is A after all: dm_ffx_touch)
++#define HAND_TEXT_W 260.0f   // an entry's text runs this far right of the hand's fingertip, at most (a long weapon name: half the picture)
++#define HAND_SIDE 60.0f      // a tap further right than this of the fingertip may be on the next entry of a row (the item menu's tabs are 75 apart)
++// One D-pad press, then where the hand is: the hand that is at a new place is the one the D-pad moves (*cur, whichever was followed before); with none at a new
++// place, *cur stays if it is still drawn. Returns 1 = the followed hand moved, 2 = another hand moved and is now the followed one (the one followed so far is a
++// parent level's, or a hidden window's that the game still draws: seen behind the customize list), 0 = nothing moved, -1 = no hand is drawn any more
++static int hand_step(uint64_t b, hand_pt *cur) {
++    hand_pt was[HAND_MAX], now[HAND_MAX]; int nw = hand_sample(was);
++    press(b);
++    int nn = hand_sample(now); if (!nn) return -1;
++    for (int i = 0; i < nn; i++) if (!hand_has(was, nw, now[i])) { int other = hand_has(now, nn, *cur); *cur = now[i]; return other ? 2 : 1; }
++    if (!hand_has(now, nn, *cur)) *cur = now[0];
++    return 0;
++}
++static int hand_tap(float nx, float ny) {   // 1 = A pressed
++    hand_pt h[HAND_MAX], c; int n = hand_sample(h);
++    if (!n) { LOG("ffx touch: tap, no hand drawn: A"); press(B_A); return 1; }
++    float ux = (nx - UI_X_OFF) / UI_X_SCALE, ty = ny * UI_H - 7, tol = 9, step = 0;
++#define TOL0(c) ((c).h > 0 ? (c).h : 9)
++#define WIDE(c) ((c).w > 0 ? (c).w : HAND_TEXT_W)
++#define SIDE(c) ((c).w > 0 ? (c).w : HAND_SIDE)   // the fingertip is 7 units above the middle of its line
++    c = h[0]; for (int i = 1; i < n; i++) if (hypotf(h[i].x + 30 - ux, h[i].y - ty) < hypotf(c.x + 30 - ux, c.y - ty)) c = h[i];   // to begin with, the hand nearest the tap
++    LOG("ffx touch: tap at UI %.0f,%.0f, hand at %.1f,%.1f (%d drawn)", ux, ty + 7, c.x, c.y, n);
++    tol = TOL0(c);
++    int net = 0, sure = n == 1;
++    if (!sure && fabsf(ty - c.y) <= tol) {   // on the tapped line already, but is this the hand the D-pad moves? Behind the customize list the game goes on drawing the equipment list's hand, and it was taken for the entry's: one step tells
++        int m = hand_step(B_DOWN, &c);
++        if (m < 0) { LOG("ffx touch: the hand is gone"); return 0; }
++        if (m) net++;
++        if (m == 2) LOG("ffx touch: the hand that moves is the one at %.1f,%.1f", c.x, c.y);
++        sure = 1; tol = TOL0(c);
++    }
++    // net: presses Down minus Up so far, undone if the hand does not reach the tap; sure: c is the hand the D-pad moves
++    for (int tries = 0, stuck = 0; tries < 40 && (fabsf(ty - c.y) > tol || !sure); tries++) {
++        if (fabsf(ty - c.y) <= tol) break;   // on the line already: whether this hand is the one that moves no longer matters
++        uint64_t b = ty > c.y ? B_DOWN : B_UP; hand_pt p = c;
++        int m = hand_step(b, &c);
++        if (m < 0) { LOG("ffx touch: the hand is gone"); return 0; }
++        if (m > 0) net += b == B_DOWN ? 1 : -1;   // a press that moved nothing (the end of a list) is not one to undo
++        if (m == 2) { sure = 1; stuck = 0; step = 0; tol = TOL0(c); LOG("ffx touch: the hand that moves is the one at %.1f,%.1f", c.x, c.y); continue; }
++        if (!m || fabsf(c.y - p.y) < 0.5f) { stuck++; break; }   // a list that scrolls under a still hand, or its end: one line, no more (a tap under a list scrolled it two)
++        stuck = 0; sure = 1;
++        if (fabsf(ty - c.y) > fabsf(ty - p.y) + 1) { hand_step(b == B_DOWN ? B_UP : B_DOWN, &c); net -= b == B_DOWN ? 1 : -1; LOG("ffx touch: the hand went the other way (wrapped), back"); break; }
++        if (!step || fabsf(c.y - p.y) < step) { step = fabsf(c.y - p.y); tol = c.h > 0 ? c.h : step / 2 > 5 ? step / 2 : 5; }
++    }
++    int on_line = fabsf(ty - c.y) <= tol;
++    for (int tries = 0; on_line && tries < 6 && (ux < c.x - 25 || ux > c.x + SIDE(c)); tries++) {   // another column, or a row of entries side by side
++        uint64_t b = ux > c.x ? B_RIGHT : B_LEFT; hand_pt p = c;
++        int m = hand_step(b, &c);
++        if (m < 0) { LOG("ffx touch: the hand is gone"); return 0; }
++        int better = m == 1 && fabsf(c.y - p.y) < 2 && (b == B_RIGHT ? c.x > p.x + 1 && c.x <= ux + 25 : c.x < p.x - 1 && fabsf(ux - c.x) < fabsf(ux - p.x));
++        if (!better) { hand_step(b == B_RIGHT ? B_LEFT : B_RIGHT, &c); break; }   // undone: where Left / Right change a setting instead, it is back as it was
++    }
++    int on = on_line && fabsf(ty - c.y) <= tol && ux >= c.x - 30 && ux <= c.x + WIDE(c);
++    // The equipment screen's list of weapons and armour (the menus' slot 4; its list lies under the two slots, below 215 UI units): the first tap on a piece
++    // only goes to it, so that the game shows what it would change, and a second tap on the same piece puts it on. In one tap the comparison was up for an
++    // instant only, while the keys went by
++    int look = on && net && c.y > 215 && g_menu_mask && (uint32_t)rd32(g_menu_mask) >> 4 & 1;
++    LOG("ffx touch: hand now at %.1f,%.1f (line step %.1f): %s", c.x, c.y, step, look ? "shown, a second tap puts it on" : on ? "A" : "not on the tap, nothing pressed");
++    if (look) return 1;
++    if (on) { press(B_A); return 1; }
++    for (int k = 0; k < 12 && net; k++) { press(net > 0 ? B_UP : B_DOWN); net += net > 0 ? -1 : 1; }   // a tap on no entry leaves the hand where it was
++    return 0;
++}
++#define TLOG_MAX 3000
++static _Atomic int g_tlog;
++#define TLOG(...) do { if (atomic_fetch_add(&g_tlog, 1) < TLOG_MAX) LOG(__VA_ARGS__); } while (0)
++// Go to a list's entry (w, idx) or to a fighter (who) and confirm
++static void pick(uint8_t *w, int idx, int who) {
++    if (w) {
++        // A list takes no key for a while after it comes up (+0x124, seconds: 0.45 for the commands, 0.30 for the others): a press sent before is lost
++        for (int k = 0; k < 14 && w[1] == ST_WAIT; k++) { float t; memcpy(&t, w + 0x124, 4); if (!(t >= 0 && t < 0.47f)) break; usleep(40000); }
++        int cols = w[6] == KIND_SWITCH ? 1 : win_cols(w), stuck = 0;
++        for (int tries = 0; tries < 80 && w[1] == ST_WAIT; tries++) {
++            int cur = win_cursor(w);
++            if (cur == idx) {
++                // The confirming press must not be lost (on the phone the cursor went to the entry and stayed there): press again while nothing has changed
++                int lvl = win_level(w), n = rd32(w + 0x28);
++                for (int again = 0; again < 2; again++) {
++                    press(B_A);
++                    for (int k = 0; k < 6 && w[1] == ST_WAIT && win_level(w) == lvl && rd32(w + 0x28) == n && win_cursor(w) == idx; k++) usleep(40000);
++                    if (w[1] != ST_WAIT || win_level(w) != lvl || rd32(w + 0x28) != n || win_cursor(w) != idx) break;
++                    LOG("ffx touch: entry %d not taken, A pressed again", idx);
++                }
++                break;
++            }
++            if (cur / cols != idx / cols) press(cur < idx ? B_DOWN : B_UP);
++            else press(cur < idx ? B_RIGHT : B_LEFT);
++            if (win_cursor(w) != cur) stuck = 0; else if (++stuck >= 3) { LOG("ffx touch: the cursor stays on %d, entry %d given up", cur, idx); break; }   // an entry the cursor cannot reach
++        }
++    } else {
++        // The D-pad's part depends on how the two sides stand (MsBattleCursorType = the signed byte at btl + 0x21a1; the game's table at nro484+0xf48840):
++        // types 0 and 1 go through one side's fighters with Up / Down and change sides with Left / Right, types 2 and 3 the other way round
++        static const uint64_t next[4] = {B_DOWN, B_UP, B_LEFT, B_RIGHT}, side[4] = {B_LEFT, B_LEFT, B_UP, B_UP};
++        int type = (int8_t)g_btl[0x21a1]; if (type < 0 || type > 3) type = 3;
++        uint32_t want = 1u << who;
++        // A fighter the cursor never reaches (not a valid target of this action) must not send the cursor round and round: stop once a place comes back
++        uint32_t been[24]; int nbeen = 0, sides = 0;
++        for (int tries = 0; tries < 24 && target_mode(); tries++) {
++            uint32_t mask = (uint32_t)rd32(g_target + 0xa8);
++            if (mask & want) {
++                // One press, held three frames: the target cursor's window stays up while the action plays (seen on the Mac), so nothing here tells a lost press
++                // from a taken one, and a second press could confirm the next turn's command
++                pthread_mutex_lock(&g_pub); g_pulse = B_A; publish(); pthread_mutex_unlock(&g_pub); usleep(110000);
++                pthread_mutex_lock(&g_pub); g_pulse = 0; publish(); pthread_mutex_unlock(&g_pub); usleep(80000);
++                break;
++            }
++            if ((mask >= 1u << 20) != (who >= 20)) {
++                // On the phone Left took the cursor from the enemies to the party, and Left again only went through the party: the way back is taken to be the
++                // opposite button. One try each, then give up: more presses only send the cursor through the fighters of its side
++                static const uint64_t back[4] = {B_RIGHT, B_RIGHT, B_DOWN, B_DOWN};
++                if (++sides > 2) { LOG("ffx touch: the cursor does not change sides, fighter %d given up", who); break; }
++                press((sides == 1) == (who < 20) ? side[type] : back[type]); continue;
++            }
++            int again = 0; for (int k = 0; k < nbeen; k++) if (been[k] == mask) again = 1;
++            if (again) { LOG("ffx touch: the cursor went round without reaching fighter %d, given up", who); break; }
++            been[nbeen++] = mask; press(next[type]);
++        }
++    }
++}
++// This port is FINAL FANTASY X alone: the collection's launcher (the other programs' data is not shipped) is passed without the player, by choosing its first
++// line as soon as its list is up. DM_FFX_LAUNCHER=1 leaves the launcher to the player
++static void *launcher_skip(void *arg) {
++    (void)arg; int stable = 0, tries = 0, gone = 0;
++    for (int k = 0; k < 900 && tries < 6; k++) {   // three minutes at most
++        usleep(200000);
++        hand_pt h;
++        if (!launcher_hand(&h)) { stable = 0; if (tries && ++gone > 40) break; continue; }   // chosen, and the launcher has been away for 8 s
++        gone = 0;
++        if (++stable < 3) continue;
++        if (atomic_exchange(&g_busy, 1)) continue;   // the player is at it
++        LOG("ffx touch: the launcher is up: FINAL FANTASY X chosen for the player (try %d)", ++tries);
++        hand_tap(0.21f, 0.170f);
++        atomic_store(&g_busy, 0); stable = -15;   // 3 s before looking again
++    }
++    return NULL;
++}
++static void *worker(void *arg) {
++    (void)arg;
++    uint8_t *w = atomic_load(&g_job_win); int idx = atomic_load(&g_job_idx), who = atomic_load(&g_job_chr);
++    uint64_t btn = atomic_load(&g_job_btn);
++again:
++    if (btn == Z_TAP) {
++        static int ignored; static uint64_t last;   // never a dead end: the third tap in a row that pressed nothing is A after all
++        uint64_t now = mono_ns(); float x = atomic_load(&g_job_x), y = atomic_load(&g_job_y);
++        // A tap is for what was on screen when it was made. Waiting for the battle list that comes next was tried and given up: it opened another command than
++        // the one the player had seen at that place (the next character's list comes up scrolled to where its cursor was left)
++        if (battle_waiting()) {
++            uint64_t tab = hit_tab(x, y);
++            w = NULL; idx = tab ? -1 : hit_window(x, y, &w); who = idx >= 0 || tab ? -1 : hit_target(x, y);
++            if (tab) { LOG("ffx touch: the tap waited for the list: its %s", tab == B_LEFT ? "label above" : tab == B_RIGHT ? "second page label" : "foot, nothing"); if (tab != Z_NONE) press(tab); }
++            else if (idx >= 0 || who >= 0) { LOG("ffx touch: the tap waited for the list: %s %d", w ? "entry" : "fighter", w ? idx : who); if (w) win_log(w, idx, x, y); pick(w, idx, who); }
++            else TLOG("ffx touch: the tap waited for the list, and is on nothing there");
++        } else if (hand_tap(x, y)) ignored = 0;
++        else { ignored = now - last < 2500000000ull ? ignored + 1 : 1; last = now; if (ignored >= 3) { ignored = 0; LOG("ffx touch: three taps on nothing, A"); press(B_A); } }
++    } else if (btn == Z_STEPS) {
++        for (int k; (k = atomic_exchange(&g_steps, 0)); ) for (int j = 0; j < abs(k) && j < 30; j++) press(k > 0 ? B_DOWN : B_UP);
++    } else if (btn == Z_SCROLL) {   // the list on top, a page: its cursor goes as many rows as it shows
++        for (int i = WIN_N - 1; i >= 0 && battle_waiting(); i--) { uint8_t *l = g_win + i * WIN_SZ;
++            if (l[1] != ST_WAIT || l[2] == 1) continue;
++            int rows = rd16(l + 0x3e); if (rows < 1 || rows > 8) rows = 3;
++            for (int k = 0; k < rows && l[1] == ST_WAIT; k++) press(idx > 0 ? B_DOWN : B_UP);
++            break; }
++    } else if (btn) press(btn);             // a zone's button tapped briefly
++    else pick(w, idx, who);
++    for (uint64_t q; (q = atomic_exchange(&g_queued, 0)); ) press(q);   // a zone tapped while this job ran
++    if (atomic_exchange(&g_pend, 0)) { btn = Z_TAP; goto again; }   // a tap that came meanwhile
++    if (atomic_load(&g_steps)) { btn = Z_STEPS; goto again; }
++    atomic_store(&g_busy, 0);
++    if ((btn = atomic_exchange(&g_queued, 0))) press(btn);   // one that came between the last look and the flag
++    return NULL;
++}
++static void start_job(uint8_t *w, int idx, int who, uint64_t btn) {
++    if (atomic_exchange(&g_busy, 1)) { if (btn == Z_TAP) atomic_store(&g_pend, 1); return; }
++    atomic_store(&g_job_win, w); atomic_store(&g_job_idx, idx); atomic_store(&g_job_chr, who); atomic_store(&g_job_btn, btn);
++    pthread_t th; if (pthread_create(&th, NULL, worker, NULL)) atomic_store(&g_busy, 0); else pthread_detach(th);
++}
++static const char *zone_name(uint64_t b) { return b == B_X ? "X" : b == B_B ? "B" : b == B_L ? "L" : b == B_R ? "R" : b == B_PLUS ? "+" : b == Z_ENC ? "encounters" : "?"; }
++// ---- The overdrives that ask for an input ----
++// Their windows share one static block of nro484 ("od", checked against the adrp pair of TOBtlGetTidusLimitWindowStatus): Tidus's gauge (state at +0xc0, 4 = the
++// input), Auron's sequence of keys (+0xa8; the expected keys a table of u16 at the pointer +0xb8, PS2 pad bits, the next one's index at +0xb0), Lulu's stick turns
++// (+0x114) and Wakka's reels (the byte at +0, with the timer at +0xd8 running). While one is up nobody "chooses" (toActiveBit is 0), so a tap was A already, but
++// sent when the finger lifted and after a look for the menus' hand: too late for a gauge whose winning zone lasts two frames. There a finger presses as it lands:
++// A for Tidus and Wakka; for Auron the key the game expects next (the sequence is on screen: what is asked of the player is speed, and a phone has no such keys);
++// for Lulu the finger turning round the middle of the picture is the stick turning (both sticks: which one the game reads there was not seen running)
++static uint8_t *g_od;
++enum { OD_NONE, OD_TIDUS, OD_AURON, OD_LULU, OD_WAKKA };
++static void od_find(module_t *m) { uint8_t *f = module_sym(m, "TOBtlGetTidusLimitWindowStatus"); g_od = f ? anchored(m, "the overdrives' inputs", f, 0x39da54d0) : NULL; }
++static int od_input(void) {
++    if (!g_od || !g_ffx || !atomic_load(&g_ffx->loaded) || g_btl[0x10] != 1) return OD_NONE;
++    if (rd16(g_od + 0xc0) == 4) return OD_TIDUS;
++    if (rd16(g_od + 0xa8) == 4) return OD_AURON;
++    if (rd16(g_od + 0x114) == 4) return OD_LULU;
++    if (g_od[0] == 1 && g_od[0xd8] == 2) return OD_WAKKA;
++    return OD_NONE;
++}
++static uint64_t od_auron_key(void) {
++    uint8_t *tab = *(uint8_t **)(g_od + 0xb8); int i = rd16(g_od + 0xb0), n = rd32(g_od + 0xb4);
++    if (!ptr_ok(tab) || i < 0 || i >= n || n > 16) return 0;
++    switch ((uint16_t)rd16(tab + 2 * i)) {
++    case 0x1000: return B_UP; case 0x2000: return B_RIGHT; case 0x4000: return B_DOWN; case 0x8000: return B_LEFT;
++    case 0x20: return B_A; case 0x40: return B_B; case 0x10: return B_X; case 0x80: return B_Y; case 0x04: return B_L; case 0x08: return B_R;
++    }
++    return 0;
++}
++static void zone_fire(uint64_t zone) {
++    if (zone == Z_ENC) { if (found() && g_enc) { *g_enc = *g_enc ? 0 : 1; LOG("ffx touch: random encounters %s", *g_enc ? "on" : "off"); } }
++    else if (zone) { if (atomic_load(&g_busy)) atomic_store(&g_queued, zone); else start_job(NULL, -1, -1, zone); }
++}
++// For a front end that draws its own buttons (DmGamepad.m), around the picture where the screen leaves room, and only those that mean something at the moment:
++// dm_ffx_context says what the game is showing (-1 not this collection, 0 one of its programs this file knows nothing of: the launcher, X-2; 1 the field,
++// 2 a menu, 3 a battle), dm_ffx_button presses one once (0 menu X, 1 back B, 2 party L, 3 pause +, 4 random encounters on / off), and dm_ffx_front_buttons(1)
++// turns this file's own zones off, as the front end then takes the touches on its buttons itself
++static _Atomic int g_front_buttons;
++void dm_ffx_front_buttons(int on) { atomic_store(&g_front_buttons, on); }
++int dm_ffx_context(void) {
++    if (!collection()) return -1;
++    if (!found()) return 0;
++    if (g_btl[0x10] == 1) return 3;
++    if (g_btl[0x10]) return 2;   // a battle that begins or ends, GAME OVER: nothing but going on
++    if ((g_menu_flag && *g_menu_flag) || (g_cloud_state && rd32(g_cloud_state + 4))) return 2;
++    // A screen that draws the pointing hand is a menu too, whatever the game calls it: the title's two lines, a dialog's choice box on the field. The front end
++    // asks several times a second: a hand drawn since it last asked (or within the last second, so that the answer does not flicker between two frames) is a menu.
++    // Without this the title showed the field's stick and "Action" instead of the D-pad
++    static uint32_t last_n; static uint64_t last_hand_ns;
++    uint32_t n = ffx_hand_ring0.n + ffx_hand_ring1.n; uint64_t now = mono_ns();
++    if (n != last_n) { last_n = n; last_hand_ns = now; }
++    if (last_hand_ns && now - last_hand_ns < 1000000000ull) return 2;
++    return 1;
++}
++void dm_ffx_button(int which) {
++    static const uint64_t k[5] = {B_X, B_B, B_L, B_PLUS, Z_ENC};
++    if (which < 0 || which > 4 || !collection()) return;
++    LOG("ffx touch: button %s", zone_name(k[which])); zone_fire(k[which]);
++}
++// The overdrives' inputs for a front end that draws its own controls (DmGamepad.m): dm_ffx_od says which input the game waits for (0 none, 1 Tidus's gauge,
++// 2 Auron's sequence, 3 Lulu's stick, 4 Wakka's reels); for Auron dm_ffx_od_keys gives the distinct keys of the sequence asked, in a fixed order (left, up,
++// down, right, Y, X, B, A, L, R: host button bits), which the player presses in the order the game shows; dm_ffx_od_key holds or releases a key (pressed as the
++// finger lands, and the game takes a key again only after its release); dm_ffx_od_stick tilts the stick (x right, y up, each -1 … 1; 0, 0 lets go)
++int dm_ffx_od(void) { return collection() ? od_input() : 0; }
++int dm_ffx_od_keys(uint32_t *keys, int max) {
++    static const uint32_t order[10] = {B_LEFT, B_UP, B_DOWN, B_RIGHT, B_Y, B_X, B_B, B_A, B_L, B_R}; static const uint16_t ps2[10] = {0x8000, 0x1000, 0x4000, 0x2000, 0x80, 0x10, 0x40, 0x20, 0x04, 0x08};
++    if (od_input() != OD_AURON) return 0;
++    uint8_t *tab = *(uint8_t **)(g_od + 0xb8); int n = rd32(g_od + 0xb4), k = 0;
++    if (!ptr_ok(tab) || n < 1 || n > 16) return 0;
++    for (int j = 0; j < 10 && k < max; j++) for (int i = 0; i < n; i++) if ((uint16_t)rd16(tab + 2 * i) == ps2[j]) { keys[k++] = order[j]; break; }
++    return k;
++}
++void dm_ffx_od_key(uint32_t key, int down) {
++    pthread_mutex_lock(&g_pub); if (down) g_front_hold |= key; else g_front_hold &= ~(uint64_t)key; publish(); pthread_mutex_unlock(&g_pub);
++    if (down) LOG("ffx touch: overdrive key %#x", key);
++}
++// The front end's full gamepad (dm_ffx_front_buttons(2), kept over the touch-the-line layer after trying both: every key of the game on screen, named by
++// what it does, and no gesture on the picture): dm_ffx_key holds or releases any key (host button bits), dm_ffx_stick tilts the left stick alone
++void dm_ffx_key(uint32_t key, int down) {
++    pthread_mutex_lock(&g_pub); if (down) g_front_hold |= key; else g_front_hold &= ~(uint64_t)key; publish(); pthread_mutex_unlock(&g_pub);
++}
++void dm_ffx_stick(float x, float y) {
++    pthread_mutex_lock(&g_pub); g_lx = (int32_t)lrintf(x * 32767); g_ly = (int32_t)lrintf(y * 32767); publish(); pthread_mutex_unlock(&g_pub);
++}
++void dm_ffx_od_stick(float x, float y) {
++    pthread_mutex_lock(&g_pub); g_rx = g_lx = (int32_t)lrintf(x * 32767); g_ry = g_ly = (int32_t)lrintf(y * 32767); publish(); pthread_mutex_unlock(&g_pub);
++}
++// The game keeps its key bindings in save:/GameSettings (a text file; "ffxKeyBinding=" and 81 numbers), and its pause menu changes them. The 19th to 23rd
++// numbers are the pad's five main buttons (12,13,11,14,15 as the game writes them at first). On one device they had become 13,12,15,14,11 (confirm and
++// cancel swapped, set by stray taps in that menu): every A this file pressed was then a cancel, so nothing could be tapped from then on, through
++// every version, while another device never showed it. This file presses the keys the game has by default: when the save is mounted (hle_fs.c), before the game
++// reads the file, those five numbers are put back
++void dm_ffx_settings(const char *dir) {
++    const char *e = getenv("DM_FFX_TOUCH"); if (e && !atoi(e)) return;
++    char path[1100], buf[8192]; snprintf(path, sizeof path, "%s/GameSettings", dir);
++    FILE *f = fopen(path, "rb"); if (!f) return;
++    size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
++    char *k = strstr(buf, "ffxKeyBinding="); if (!k) return;
++    char *q = k + 14; static const int def[5] = {12, 13, 11, 14, 15}; int changed = 0;
++    for (int i = 0; i < 23; i++) {   // numbers of one or two digits between commas
++        char *c = q; while (*c >= '0' && *c <= '9') c++;
++        if (c == q || *c != ',') return;   // not the form expected: left as it is
++        if (i >= 18) { int v = atoi(q), d = def[i - 18];
++            if (v != d) { if (c - q != 2) return; q[0] = (char)('0' + d / 10); q[1] = (char)('0' + d % 10); changed = 1; } }
++        q = c + 1;
++    }
++    if (!changed) return;
++    char tmp[1120]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
++    f = fopen(tmp, "wb"); if (!f) return;
++    int ok = fwrite(buf, 1, n, f) == n; ok &= !fclose(f);
++    if (ok && !rename(tmp, path)) LOG("ffx touch: the game's key bindings (GameSettings) were not the default ones: put back, the touch layer presses the default keys");
++    else { unlink(tmp); LOG("[RED] ffx touch: the game's key bindings are not the default ones and could not be put back: taps will not confirm"); }
++}
++// From hle_touch.c, with every set of touch points: 1 = taken here, the game sees no touch.
++// A finger does one thing, decided where it lands, and nothing is held for as long as a finger merely rests on the glass: on the phone the zones sit where the thumbs
++// grip an unfolded screen, and while they held their buttons for as long as they were touched, a resting thumb held Menu or Back and nothing else got through.
++// · on a zone: its button is pressed once when the finger lifts (within ZONE_TAP_NS, without having moved);
++// · on a battle entry or a fighter: picked at once;
++// · elsewhere: the stick once it moves; a tap (A) if it lifts soon without moving; a second finger while the stick is tilted holds A.
++// Every finger's landing and lifting is logged (the first TLOG_MAX lines), so a session's log says what each touch became.
++enum { R_FREE, R_ZONE, R_PICK, R_MOVE, R_SECOND, R_SPIN };
++int dm_ffx_touch(const dm_touch *t, int n) {
++    static int on = -1; if (on < 0) { const char *e = getenv("DM_FFX_TOUCH"); on = !e || atoi(e); }
++    if (!on || !collection()) return 0;
++    if (atomic_load(&g_front_buttons) == 2) return 1;   // the full gamepad: a touch on the picture is nothing, neither a gesture here nor a touch for the game
++    static struct { int role; float x0, y0, x1, y1, sy; uint64_t t0, btn; int moved, still, menu, stepped, board, onlist, known; uint32_t h0; float far; } f[16];   // known: whether a hand is drawn has been looked at (h0: the hands drawn when the finger landed)   // far: the farthest the finger went from where it landed   // the fingers, by the front end's id; touch sets come from one thread at a time (hle_touch.c's callers)
++    int seen[16] = {0}; uint64_t now = mono_ns(); int tap = 0, scroll = 0, steps = 0; uint64_t zone = 0; float tx = 0, ty = 0;
++    pthread_mutex_lock(&g_pub);
++    for (int i = 0; i < n; i++) {
++        uint32_t id = t[i].id; if (id >= 16) continue;
++        seen[id] = 1;
++        if (f[id].role == R_FREE) {   // a finger lands
++            f[id].x0 = t[i].x; f[id].y0 = t[i].y; f[id].t0 = now; f[id].moved = 0; f[id].btn = 0; f[id].still = 0; f[id].menu = 0; f[id].stepped = 0; f[id].board = 0; f[id].onlist = 0; f[id].far = 0; f[id].known = 0; f[id].h0 = ffx_hand_ring0.n + ffx_hand_ring1.n; f[id].x1 = t[i].x; f[id].y1 = f[id].sy = t[i].y;
++            float zbest = ZONE_R;
++            for (size_t z = 0; z < sizeof k_zone / sizeof *k_zone && !atomic_load(&g_front_buttons); z++) {
++                float d = hypotf((t[i].x - k_zone[z].x) * ASPECT, t[i].y - k_zone[z].y);
++                if (d <= zbest) { zbest = d; f[id].btn = k_zone[z].btn; }
++            }
++            if (f[id].btn) { f[id].role = R_ZONE; TLOG("ffx touch: #%u down %.3f,%.3f on zone %s", id, t[i].x, t[i].y, zone_name(f[id].btn)); }
++            else {   // what a finger on a battle entry or a fighter picks is decided when it lifts: picked at once, a slide begun on an entry chose it
++                int tilted = 0; for (int k = 0; k < 16; k++) if (f[k].role == R_MOVE && f[k].moved && !f[k].still && !f[k].menu) tilted = 1;
++                int od = od_input();
++                if (atomic_load(&g_front_buttons) && (od == OD_AURON || od == OD_LULU)) od = OD_NONE;   // the front end draws the keys to press and a stick: no key for a tap beside them
++                if (od == OD_TIDUS || od == OD_WAKKA || od == OD_AURON) {   // the key at once, held for as long as the finger stays
++                    uint64_t key = od == OD_AURON ? od_auron_key() : B_A;
++                    f[id].role = R_SECOND; f[id].btn = key; g_hold |= key;
++                    LOG("ffx touch: #%u down on an overdrive's input (%d): key %#llx", id, od, (unsigned long long)key); continue;
++                }
++                if (od == OD_LULU) { f[id].role = R_SPIN; LOG("ffx touch: #%u down on Lulu's overdrive: the finger turns the stick", id); }
++                else if (tilted) { f[id].role = R_SECOND; f[id].btn = B_A; g_hold |= B_A; }
++                else { f[id].role = R_MOVE; f[id].still = battle_waiting();
++                    if (f[id].still) { uint8_t *lw = NULL; f[id].onlist = hit_window(t[i].x, t[i].y, &lw) >= 0; }   // only a slide that begins on the list moves it
++                    f[id].menu = !f[id].still && found() && ((g_menu_flag && *g_menu_flag) || (g_cloud_state && rd32(g_cloud_state + 4)));
++                    // the sphere grid's board itself is moved with the stick: a menu for slides only while one of its lists is up
++                    if (f[id].menu && g_menu_mask && (uint32_t)rd32(g_menu_mask) >> 19 & 1 && g_abm_act && rd16(g_abm_act) < 0) { f[id].menu = 0; f[id].board = 1; } }
++                TLOG("ffx touch: #%u down %.3f,%.3f %s", id, t[i].x, t[i].y, tilted ? "second finger: A held" : f[id].still ? "(a battle list or the target cursor waits)" : f[id].menu ? "(a menu is open)" : "");
++            }
++        }
++        if (f[id].role == R_SPIN) {   // the stick points from the middle of the picture to the finger, at full tilt
++            float dx = (t[i].x - 0.5f) * ASPECT, dy = t[i].y - 0.5f, d = hypotf(dx, dy);
++            if (d > 0.03f) { g_rx = g_lx = (int32_t)lrintf(dx / d * 32767); g_ry = g_ly = (int32_t)lrintf(-dy / d * 32767); }
++        } else if (f[id].role == R_MOVE || f[id].role == R_ZONE) {
++            float dx = (t[i].x - f[id].x0) * ASPECT, dy = t[i].y - f[id].y0, d = hypotf(dx, dy);
++            if (d > STICK_DEAD) f[id].moved = 1;
++            if (d > f[id].far) f[id].far = d;
++            // A screen that draws the pointing hand is a menu for a slide, whatever the game calls it: the title's two lines are no "menu" to the game, and a slide
++            // there was the stick, which swapped them at the least move (seen on the foldable). Whether a hand is drawn shows a moment after the finger landed (the
++            // game has drawn a frame or two since): until then the finger is neither stick nor slide
++            if (f[id].role == R_MOVE && !f[id].known && !f[id].still && !f[id].menu && !f[id].board) {
++                if (now - f[id].t0 < 90000000ull) continue;
++                hand_pt hp; f[id].known = 1;
++                if (ffx_hand_ring0.n + ffx_hand_ring1.n != f[id].h0 || screens_hand(&hp)) { f[id].menu = 1; TLOG("ffx touch: #%u slides over a screen that shows the hand: a menu", id); }   // the lines are counted from where the finger landed: counted from here, a quick slide lost its first line
++            }
++            f[id].x1 = t[i].x; f[id].y1 = t[i].y;
++            // A finger that was walking when a battle began is no stick there: it went on driving the battle's list (its cursor ran to the last command by itself)
++            if (f[id].role == R_MOVE && !f[id].still && !f[id].menu && g_ffx && atomic_load(&g_ffx->loaded) && g_btl[0x10]) { f[id].still = 1; f[id].onlist = 0; g_lx = g_ly = 0; }
++            // Over a menu a finger sliding up or down moves the cursor a line for every MENU_STEP it travels, the way a list is scrolled on a phone: up brings what is below
++            if (f[id].role == R_MOVE && f[id].menu && f[id].moved) { float tr = (f[id].sy - t[i].y) / MENU_STEP; int k = (int)(tr + (tr < 0 ? -0.04f : 0.04f));
++                if (k) { f[id].sy -= (float)k * MENU_STEP; f[id].stepped = 1; atomic_fetch_add(&g_steps, k); steps = 1; } }
++            // The stick follows the finger from where it landed. No stick while a battle list or the target cursor waits: a finger sliding there sent the cursor racing through the targets
++            if (f[id].role == R_MOVE && f[id].moved && !f[id].still && !f[id].menu) { float m = d > STICK_REACH ? STICK_REACH / d : 1; g_lx = (int32_t)lrintf(dx * m / STICK_REACH * 32767); g_ly = (int32_t)lrintf(-dy * m / STICK_REACH * 32767);
++                // on the sphere grid's board the picture follows the finger, as a map does on a phone, and not too fast: the stick the other way, at most two thirds
++                if (f[id].board) { g_lx = -g_lx * 2 / 3; g_ly = -g_ly * 2 / 3; } }
++        }
++    }
++    for (int id = 0; id < 16; id++) if (!seen[id] && f[id].role != R_FREE) {   // a finger lifts
++        uint64_t held = now - f[id].t0;
++        if (f[id].role == R_ZONE) {
++            int ok = !f[id].moved && held < ZONE_TAP_NS;
++            TLOG("ffx touch: #%d up after %.2f s on zone %s: %s", id, (double)held / 1e9, zone_name(f[id].btn), ok ? "pressed" : f[id].moved ? "moved, nothing" : "rested, nothing");
++            if (ok) zone = f[id].btn;
++        } else if (f[id].role == R_SECOND) g_hold &= ~f[id].btn;
++        else if (f[id].role == R_SPIN) g_rx = g_ry = g_lx = g_ly = 0;
++        else if (f[id].role == R_MOVE) {
++            uint64_t zone0 = zone;
++            if (f[id].moved && !f[id].still) g_lx = g_ly = 0;
++            // A quick slide to the left or right over a menu: the next or the previous character or page (R / L), which no entry on screen stands for
++            if (f[id].menu && f[id].moved && !f[id].stepped && fabsf(f[id].x1 - f[id].x0) > 0.12f && fabsf(f[id].y1 - f[id].y0) < 0.08f && held < 800000000ull) zone = f[id].x1 < f[id].x0 ? B_R : B_L;
++            if (f[id].moved && f[id].still && f[id].onlist && fabsf(f[id].x1 - f[id].x0) > 0.07f && fabsf(f[id].y1 - f[id].y0) < 0.05f) zone = f[id].x1 < f[id].x0 ? B_RIGHT : B_LEFT;   // a slide across the list: its other pages (the overdrives at the left, the second page at the right)
++            else if (f[id].moved && f[id].still && f[id].onlist && fabsf(f[id].y1 - f[id].y0) > 0.06f) scroll = f[id].y1 < f[id].y0 ? 1 : -1;   // a slide up a battle list brings what is below
++            // a tap, unless the touch was one of the gestures above (a page, a line, another page or character)
++            int gesture = scroll || f[id].stepped || (zone && zone != zone0);
++            int is_tap = !gesture && (f[id].far < TAP_SLOP ? held < (f[id].still ? 1000000000ull : TAP_NS) : f[id].far < TAP_SLOP_QUICK && held < TAP_QUICK_NS);
++            if (is_tap) { tap = 1; tx = f[id].x0; ty = f[id].y0; }
++            TLOG("ffx touch: #%d up after %.2f s, %.3f away at most: %s", id, (double)held / 1e9, (double)f[id].far, is_tap ? "tap" : scroll ? "slid up or down: the battle list moves a page" : f[id].stepped ? "slid over a menu: its lines moved" : zone && zone != zone0 ? "slid across: the other page or character" : f[id].still || f[id].menu ? "slid or rested, nothing" : f[id].moved ? "stick released" : "rested, nothing");
++        }
++        f[id].role = R_FREE; f[id].btn = 0;
++    }
++    int any_second = 0; for (int k = 0; k < 16; k++) if (f[k].role == R_SECOND) any_second = 1;
++    if (!any_second) g_hold = 0;   // nothing but a second finger holds a button
++    publish();
++    pthread_mutex_unlock(&g_pub);
++    zone_fire(zone);
++    if (scroll) start_job(NULL, scroll, -1, Z_SCROLL);
++    if (steps) start_job(NULL, -1, -1, Z_STEPS);
++    if (tap && !battle_waiting()) { atomic_store(&g_job_x, tx); atomic_store(&g_job_y, ty); start_job(NULL, -1, -1, Z_TAP); }
++    else if (tap) {   // a list or the target cursor that came up while the finger was down: the tap counts where it landed
++        uint8_t *w = NULL; int idx = hit_window(tx, ty, &w), who = idx >= 0 ? -1 : hit_target(tx, ty);
++        static uint64_t last; static int ignored;   // never a dead end: the third tap in a row that nothing takes is A after all
++        // While the worker presses keys the list is on its way (a page, a pick): what is under the finger is judged once it has arrived. Judged at once, a tap
++        // made as a slid list settled opened the entry above the one touched (seen on the phone)
++        uint64_t tab = atomic_load(&g_busy) ? 0 : hit_tab(tx, ty);
++        if (tab) { ignored = 0; LOG("ffx touch: at lift, the command list's %s", tab == B_LEFT ? "label above: Left" : tab == B_RIGHT ? "second page label: Right" : "foot: nothing"); if (tab != Z_NONE) start_job(NULL, -1, -1, tab); }
++        else if (atomic_load(&g_busy)) { atomic_store(&g_job_x, tx); atomic_store(&g_job_y, ty); atomic_store(&g_pend, 1); TLOG("ffx touch: tap kept until the keys in progress are done"); }
++        else if (idx >= 0 || who >= 0) { ignored = 0; LOG("ffx touch: at lift, %s %d", w ? "entry" : "fighter", w ? idx : who); if (w) win_log(w, idx, tx, ty); start_job(w, idx, who, 0); }
++        else { ignored = now - last < 2500000000ull ? ignored + 1 : 1; last = now;
++            if (ignored >= 3) { ignored = 0; LOG("ffx touch: three taps on nothing, A"); start_job(NULL, -1, -1, B_A); } else TLOG("ffx touch: tap on nothing while a battle list or the target cursor waits (%d)", ignored); }
++    }
++    return 1;
++}
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 025b37d..0187d00 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -248,6 +248,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+     pthread_mutex_unlock(&g_lock);
+     if (txn_err) front_save_failed(txn_err);
+     if (!ro && !txn) mkdir(dir, 0755);
++    if (!strcmp(name, "save")) { void dm_ffx_settings(const char *dir); dm_ffx_settings(txn ? g_mnt[g_nmnt - 1].dir : dir); }   // hle_ffx_touch.c: FINAL FANTASY X's key bindings
+     LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[g_nmnt - 1].overlay[0] ? " (overlay first)" : "");
+     return RES_OK;
+ }
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 6cd029d..39e4010 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -83,6 +83,8 @@ static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int
+     uint64_t old = atomic_exchange(&g_sc_btn, buttons); atomic_fetch_or(&g_sc_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_sc_axes, pack(lx, ly, rx, ry));
+     shake_note();
+ }
++void dm_script_state(uint64_t buttons, int32_t lx, int32_t ly) { script_set(buttons, lx, ly, 0, 0); }
++void dm_script_state2(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { script_set(buttons, lx, ly, rx, ry); }   // hle_ffx_touch.c, with the right stick (Lulu's overdrive)   // hle_ffx_touch.c: buttons and the left stick from its touch gestures
+ uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
+ // DM_KEYS scripted input (for tests): "seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
+ //   L<x>/<y> and R<x>/<y> = a stick tilted part way (each -1 to 1, y up: a cursor that a full tilt sweeps past its target), T<x>x<y> = a touch at normalized picture coordinates (origin top left) for the hold time, and Shake = the controller shaken for the hold time (at least one whole shake);
+@@ -256,6 +258,13 @@ static void *ctl_main(void *arg) {
+                 if (!strncmp(line, "bufsnap ", 8)) {   // bufsnap <shader key> <hex address> <bytes> <path>: guest memory as the GPU left it right after that shader's next dispatch (nvn_mtl.m dm_gfx_bufsnap)
+                     void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path); char key[32] = {0}, path[512] = {0}; unsigned long long a = 0, n = 0;
+                     if (sscanf(line + 8, "%31s %llx %lli %511s", key, &a, &n, path) == 4) dm_gfx_bufsnap(key, a, (size_t)n, path); else LOG("DM_CTL: bufsnap <shader key> <hex address> <bytes> <path>"); continue; }
++                if (!strncmp(line, "drag ", 5)) {   // drag <x0> <y0> <x1> <y1> <seconds>: one finger down at the first point, moved to the second in 0.2 s, held there, lifted (hle_ffx_touch.c's stick)
++                    float x0, y0, x1, y1, secs;
++                    if (sscanf(line + 5, "%f %f %f %f %f", &x0, &y0, &x1, &y1, &secs) == 5) {
++                        for (int k = 0; k <= 10; k++) { dm_touch t = {0, x0 + (x1 - x0) * k / 10, y0 + (y1 - y0) * k / 10}; dm_touch_script(&t, 1); usleep(20000); }
++                        usleep((useconds_t)(secs * 1e6)); dm_touch_script(NULL, 0); LOG("DM_CTL: drag %.2f,%.2f → %.2f,%.2f held %.1f s", x0, y0, x1, y1, secs);
++                    } else LOG("DM_CTL: drag <x0> <y0> <x1> <y1> <seconds>");
++                    continue; }
+                 if (!strncmp(line, "peek ", 5)) { void dm_ctl_peek(uint64_t a, int n); char *e2; uint64_t a = strtoull(line + 5, &e2, 16); dm_ctl_peek(a, (int)strtol(e2, NULL, 0)); continue; }
+                 if (!strncmp(line, "memdump ", 8)) { void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path); char *e2, *e3; uint64_t a = strtoull(line + 8, &e2, 16), n = strtoull(e2, &e3, 0);
+                                                      while (*e3 == ' ') e3++; dm_ctl_memdump(a, n, e3); continue; }
+diff --git a/dm/host/hle_touch.c b/dm/host/hle_touch.c
+index d28c15d..7086d53 100644
+--- a/dm/host/hle_touch.c
++++ b/dm/host/hle_touch.c
+@@ -17,7 +17,9 @@ static struct { int down, pend; float x, y; } g_gf[16];   // the gesture recogni
+ static pthread_mutex_t g_tl = PTHREAD_MUTEX_INITIALIZER;
+ static int64_t g_tsamp; static uint64_t g_tlast_ns;
+ 
++int dm_ffx_touch(const dm_touch *t, int n);   // hle_ffx_touch.c: FINAL FANTASY X's battle commands by touch
+ static void touch_apply(const dm_touch *t, int n) {
++    if (dm_ffx_touch(t, n)) { t = NULL; n = 0; }
+     pthread_mutex_lock(&g_tl);
+     int seen[16] = {0};
+     for (int i = 0; i < n; i++) {
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index 5fdd9d7..aa6975e 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -586,6 +586,7 @@ static relocs_t relocs_of(const module_t *m) {
+     return r;
+ }
+ 
++uint64_t dm_ffx_slot(const char *name, uint64_t v);
+ static void relocate(module_t *m) {
+     relocs_t rl = relocs_of(m);
+     int cnt[3] = {0}, nint = 0, nweak0 = 0;
+@@ -600,7 +601,8 @@ static void relocate(module_t *m) {
+             uint64_t v = bind_sym(m, s, &other, &weak0);
+             if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
+             if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, m->strtab + s->st_name);
+-            if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
++            if (type == R_AARCH64_JUMP_SLOT) { if (m->nro) v = dm_ffx_slot(m->strtab + s->st_name, v);   // hle_ffx_touch.c: the menus' hand, drawn through a shim
++                *where = v; cnt[2]++; }
+             else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
+         }
+     if (!m->nro || m->loads <= 1)
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 4910e4e..1287461 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -34,7 +34,7 @@
+ #import "DmGameMenu.h"
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
++enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_FFX, C_OD, C_FX };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_FFX: one of FINAL FANTASY X's plates (FB_* << 8); C_FX: a control of its full gamepad (FX_* << 8)
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t g_touch_btn, g_shake_btn;
+@@ -133,8 +133,162 @@ static void phone_motion_start(UIView *body) {
+ static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
+ int dm_opmode(void);   // hle_oe.c: 0 = handheld
+ 
++// ---- FINAL FANTASY X/X-2's buttons (local addition) ----
++// hle_ffx_touch.c turns taps and drags on the picture into the pad. The few keys a tap cannot give are buttons drawn here, only those that mean something in what the
++// game shows (dm_ffx_context), around the picture where the screen leaves room. A capsule plate each, in the tone of the game's own menu plates
++int dm_ffx_context(void);           // -1 not this collection, 0 one of its programs the touch layer does not know (launcher, X-2), 1 field, 2 a menu, 3 battle
++int dm_ffx_encounters(void);        // random encounters: 1 on, 0 off, -1 unknown
++void dm_ffx_button(int which);      // one press: 4 random encounters on / off (0 … 3, the plates' old one-shot presses, are no longer used here: the plates hold their key)
++void dm_ffx_front_buttons(int on);  // 0 off; 1 plates only; 2 the full gamepad below: the host ignores every touch on the picture
++void dm_ffx_key(uint32_t key, int down);   // hold / release any key (host button bits, dm_input.h)
++void dm_ffx_stick(float x, float y);       // the left stick, x right, y up, -1 … 1; 0, 0 lets go
++// FB_MORE opens the drawer of rare keys; FB_PREV / FB_NEXT are the menus' permanent "Perso" keys (L / R), shown only where the screen has room for them
++enum { FB_MENU, FB_BACK, FB_PARTY, FB_PAUSE, FB_DEFEND, FB_MORE, FB_PREV, FB_NEXT, FB_N };   // the random encounters switch is in the in-game menu (dm_game_switches below)
++static const struct { uint32_t key; NSString *title, *symbol, *label; BOOL trailing; } k_fb[FB_N] = {
++    {DM_BTN_X, @"Menu", @"line.3.horizontal"}, {DM_BTN_B, @"Retour", @"arrow.uturn.backward"}, {DM_BTN_L, @"Relève", @"arrow.left.arrow.right"},
++    {DM_BTN_PLUS, @"Pause", @"pause.fill"},   // + is "Pause" everywhere (it also skips a scene)
++    {DM_BTN_X, @"Défense", @"shield.fill"},
++    {0, @"", @"ellipsis", @"Plus de touches"},
++    {DM_BTN_L, @"Perso", @"arrowtriangle.left.fill", @"Perso ◀", YES}, {DM_BTN_R, @"Perso", @"arrowtriangle.right.fill", @"Perso ▶", YES}};
++static BOOL ffxZones(void) { return !strcmp(DM_GAME_ID, "0100B3600AE9A000") || !strcmp(DM_GAME_ID, "0100BC300CB48000"); }
++static UIFont *ffxFont(CGFloat size) {
++    UIFont *f = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
++    return [UIFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded] size:size];
++}
++// One button: drawn only (no touches of its own, the pad hit-tests it). compact: icon above a small label, for a side band too narrow for a capsule
++@interface DmFfxPlate : UIView
++@property (nonatomic) BOOL over, pressed, compact, big, wanted;   // over: on the picture (lighter fill); big: iPad sizes
++@property (nonatomic) BOOL lit, trailing;                        // lit: a toggle that is on (Marcher), brighter; trailing: the symbol after the text (Perso ◀, Page ▲)
++@property (nonatomic) CGFloat scale;                             // text and symbol sizes (the drawer's keys follow the gamepad's unit), 1 for the plates
++@property (nonatomic) CGFloat rest;                              // its opacity when shown (Calme, Passer: lower)
++- (void)setTitle:(NSString *)title symbol:(NSString *)symbol;
++- (CGFloat)plateH;
++- (CGFloat)fitWidth;
++- (void)paint;
++@end
++@implementation DmFfxPlate { UIImageView *_icon; UILabel *_text; CAShapeLayer *_shine; NSString *_title, *_symbol; BOOL _styledCompact, _styledBig; }
+++ (Class)layerClass { return CAGradientLayer.class; }
++- (instancetype)initWithFrame:(CGRect)f {
++    if ((self = [super initWithFrame:f])) {
++        self.userInteractionEnabled = NO; self.alpha = 0; _rest = 1; _scale = 1;
++        CALayer *l = self.layer; l.borderWidth = 1; l.borderColor = [UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.42].CGColor; l.cornerCurve = kCACornerCurveContinuous;
++        l.shadowColor = UIColor.blackColor.CGColor; l.shadowOpacity = 0.28; l.shadowRadius = 4; l.shadowOffset = CGSizeMake(0, 1);
++        _shine = [CAShapeLayer layer]; _shine.fillColor = nil; _shine.strokeColor = [UIColor colorWithWhite:1 alpha:0.10].CGColor; _shine.lineWidth = 1;   // the inner top highlight
++        CAGradientLayer *m = [CAGradientLayer layer]; m.colors = @[(id)UIColor.blackColor.CGColor, (id)UIColor.clearColor.CGColor]; m.locations = @[@0.0, @0.45]; _shine.mask = m;
++        [l addSublayer:_shine];
++        _icon = [UIImageView new]; _icon.contentMode = UIViewContentModeCenter; _icon.tintColor = [UIColor colorWithWhite:1 alpha:0.92];
++        _text = [UILabel new]; _text.textAlignment = NSTextAlignmentCenter;
++        [self addSubview:_icon]; [self addSubview:_text];
++        [self paint];
++    }
++    return self;
++}
++- (CGFloat)plateH { return _compact ? 48 : _big ? 38 : 34; }
++- (void)restyle {
++    CGFloat ts = (_compact ? 11 : _big ? 15 : 13) * _scale, is = (_compact ? 15 : _big ? 15 : 13) * _scale;
++    _text.attributedText = [[NSAttributedString alloc] initWithString:_title ?: @"" attributes:@{NSFontAttributeName: ffxFont(ts), NSKernAttributeName: @0.2,
++        NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.92]}];
++    if (_trailing) is = round(is * 0.62);   // a small triangle after the word
++    _icon.image = _symbol.length ? [UIImage systemImageNamed:_symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:is weight:UIImageSymbolWeightSemibold]] : nil;
++    [_text sizeToFit]; [_icon sizeToFit];
++    if (!_icon.image) _icon.bounds = CGRectZero;
++    if (!_title.length) _text.bounds = CGRectZero;
++    _styledCompact = _compact; _styledBig = _big;
++    [self setNeedsLayout];
++}
++- (void)setTitle:(NSString *)title symbol:(NSString *)symbol {
++    if ([title isEqual:_title] && [symbol isEqual:_symbol]) return;
++    _title = title; _symbol = symbol; [self restyle];
++    self.accessibilityLabel = title;
++}
++- (void)setCompact:(BOOL)c { _compact = c; if (c != _styledCompact) [self restyle]; }
++- (void)setBig:(BOOL)b { _big = b; if (b != _styledBig) [self restyle]; }
++- (void)setTrailing:(BOOL)t { _trailing = t; [self restyle]; }
++- (void)setScale:(CGFloat)s { if (s == _scale) return; _scale = s; [self restyle]; }
++- (CGFloat)iconTextGap { return _icon.bounds.size.width > 0 && _text.bounds.size.width > 0 ? round((_trailing ? 4 : 6) * _scale) : 0; }
++- (CGFloat)fitWidth { return ceil(14 * _scale + _icon.bounds.size.width + self.iconTextGap + _text.bounds.size.width + 14 * _scale); }
++- (void)setLit:(BOOL)l { if (l == _lit) return; _lit = l; [self paint]; }
++- (void)paint {
++    CGFloat a = (_over ? 0.5 : 0.62) + (_pressed ? 0.18 : 0) + (_lit ? 0.2 : 0);
++    self.layer.borderColor = [UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:_lit ? 0.85 : 0.42].CGColor;
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    ((CAGradientLayer *)self.layer).colors = @[(id)[UIColor colorWithRed:38 / 255.0 green:44 / 255.0 blue:92 / 255.0 alpha:a].CGColor,
++                                               (id)[UIColor colorWithRed:16 / 255.0 green:18 / 255.0 blue:44 / 255.0 alpha:a].CGColor];
++    [CATransaction commit];
++}
++- (void)setOver:(BOOL)o { _over = o; [self paint]; }
++- (void)setPressed:(BOOL)p {
++    if (p == _pressed) return;
++    _pressed = p; [self paint];
++    [UIView animateWithDuration:p ? 0.06 : 0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
++                     animations:^{ self.transform = p ? CGAffineTransformMakeScale(0.96, 0.96) : CGAffineTransformIdentity; } completion:nil];
++}
++- (void)layoutSubviews {
++    [super layoutSubviews];
++    CGRect b = self.bounds; CGFloat w = b.size.width, h = b.size.height, r = _compact ? 14 : h / 2;
++    if (w < 8 || h < 8) return;   // not placed yet
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    self.layer.cornerRadius = r;
++    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:r].CGPath;
++    _shine.frame = b; _shine.mask.frame = b;
++    _shine.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(b, 1.5, 1.5) cornerRadius:MAX(r - 1.5, 0)].CGPath;
++    [CATransaction commit];
++    CGSize iw = _icon.bounds.size, tw = _text.bounds.size;
++    if (_compact) {
++        _icon.center = CGPointMake(w / 2, round(h * 0.37)); _text.center = CGPointMake(w / 2, round(h * 0.73));
++    } else {
++        CGFloat g = self.iconTextGap, x = round((w - (iw.width + g + tw.width)) / 2);
++        if (_trailing) { _text.center = CGPointMake(x + tw.width / 2, h / 2); _icon.center = CGPointMake(x + tw.width + g + iw.width / 2, h / 2); }
++        else { _icon.center = CGPointMake(x + iw.width / 2, h / 2); _text.center = CGPointMake(x + iw.width + g + tw.width / 2, h / 2); }
++    }
++}
++@end
++
++// ---- FINAL FANTASY X's overdrive inputs (local addition): controls of their own while the game waits for one (hle_ffx_touch.c) ----
++int dm_ffx_od(void);                          // 0 none, 1 Tidus's gauge, 2 Auron's key sequence, 3 Lulu's stick, 4 Wakka's reels
++int dm_ffx_od_keys(uint32_t *keys, int max);  // Auron: the distinct keys asked, in a fixed order (left, up, down, right, Y, X, B, A, L, R), as host button bits; the count
++void dm_ffx_od_key(uint32_t key, int down);   // hold / release a key
++void dm_ffx_od_stick(float x, float y);       // x right, y up, each -1 … 1; 0, 0 lets go
++enum { OD_NONE, OD_GAUGE, OD_KEYS, OD_STICK, OD_REELS };
++enum { OD_KEYS_MAX = 10, OD_IDX_STICK = 100 };   // a touch's owner: C_OD | index << 8, 0 the A button, 1 … the keys, OD_IDX_STICK the stick
++// A round or rounded-square control of the overdrives: drawn only (the pad hit-tests it), its fill brighter and the whole a little smaller while pressed
++@interface DmOdPad : UIView
++@property (nonatomic) BOOL pressed;
++@property (nonatomic) uint32_t bit;
++- (instancetype)initWithFill:(UIColor *)fill pressedAlpha:(CGFloat)pressedAlpha border:(UIColor *)border width:(CGFloat)width;
++@end
++@implementation DmOdPad { UIColor *_fill; CGFloat _restAlpha, _pressedAlpha; }
++- (instancetype)initWithFill:(UIColor *)fill pressedAlpha:(CGFloat)pressedAlpha border:(UIColor *)border width:(CGFloat)width {
++    if ((self = [super initWithFrame:CGRectZero])) {
++        _fill = fill; CGFloat a = 0; [fill getRed:NULL green:NULL blue:NULL alpha:&a]; _restAlpha = a; _pressedAlpha = pressedAlpha;
++        self.userInteractionEnabled = NO; self.backgroundColor = fill;
++        self.layer.borderColor = border.CGColor; self.layer.borderWidth = width; self.layer.cornerCurve = kCACornerCurveContinuous;
++        self.layer.shadowColor = UIColor.blackColor.CGColor; self.layer.shadowOpacity = 0.35; self.layer.shadowRadius = 6; self.layer.shadowOffset = CGSizeMake(0, 2);
++    }
++    return self;
++}
++- (void)layoutSubviews { [super layoutSubviews]; self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:self.layer.cornerRadius].CGPath; }
++- (void)setPressed:(BOOL)p {
++    if (p == _pressed) return;
++    _pressed = p;
++    self.backgroundColor = [_fill colorWithAlphaComponent:p ? _pressedAlpha : _restAlpha];
++    [UIView animateWithDuration:p ? 0.05 : 0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
++                     animations:^{ self.transform = p ? CGAffineTransformMakeScale(0.94, 0.94) : CGAffineTransformIdentity; } completion:nil];
++}
++@end
++static UIFont *odFont(CGFloat size, UIFontWeight w) {
++    UIFont *f = [UIFont systemFontOfSize:size weight:w];
++    return [UIFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded] size:size];
++}
++static UILabel *odLabel(NSString *text, UIFont *font, CGFloat alpha) {
++    UILabel *l = [UILabel new]; l.text = text; l.font = font; l.textColor = [UIColor colorWithWhite:1 alpha:alpha]; l.textAlignment = NSTextAlignmentCenter;
++    l.userInteractionEnabled = NO; [l sizeToFit]; return l;
++}
++
+ @interface DmGamepad : UIView
+ - (void)arrange:(DmLayout)layout;
++- (void)odPoll;
++- (void)ffxPoll;
+ - (BOOL)menuTakes:(CGPoint)p;
+ @end
+ // The menu button: a UIButton whose menu is the in-game menu (UIKit draws it and takes the touches while it is open). Its hit circle is larger than the drawn one, and a key nearer
+@@ -156,6 +310,18 @@ @implementation DmGamepad {
+     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
+     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
+     DmMenuButton *_menu;                           // opens the in-game menu (GameMenu.swift)
++    DmFfxPlate *_fb[FB_N];                          // FINAL FANTASY X's own buttons (Tap layout), nil for every other game; see "FINAL FANTASY X's buttons" below
++    int _ffxCtx, _ffxEnc;                           // dm_ffx_context / dm_ffx_encounters at the last poll
++    BOOL _ffxOn; int _ffxFront;                     // the buttons are live / what dm_ffx_front_buttons was last told (-1: nothing yet)
++    unsigned _ffxShown;                             // which buttons are shown (bit per FB_*)
++    CGPoint _ffxGear;                               // where the menu button (gear) goes in the Tap layout of this game
++    NSMapTable<UITouch *, NSNumber *> *_ffxDown;    // a touch on a button → when it landed
++    CAGradientLayer *_menuFill;                     // the gear's plate fill (this game's Tap layout only)
++    int _odMode; uint32_t _odBits[OD_KEYS_MAX]; int _odN;   // the overdrive input shown (OD_*), and Auron's keys
++    NSMutableArray<UIView *> *_odViews;             // the views of the control shown (the A button, the keys, or the stick's base, knob and hint)
++    DmOdPad *_odA; NSMutableArray<DmOdPad *> *_odKeys; DmOdPad *_odBase, *_odKnob; UILabel *_odHint;
++    CGPoint _odCentre; CGFloat _odR;                // the stick's centre and base radius
++    UIImageView *_moon;                             // beside the gear while random encounters are off (the switch is in the gear's menu), so it is not forgotten
+     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
+     unsigned _hapticSticks;
+     BOOL _stickShown;                              // the left stick was held at the last refresh
+@@ -164,6 +330,22 @@ @implementation DmGamepad {
+     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
+     DmLayout _layout;
+     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
++    // FINAL FANTASY X's full gamepad (see "FINAL FANTASY X's full gamepad" below)
++    UIView *_fxDeck;                               // holds the plates, the overdrive controls and the gamepad's own controls: its alpha is the "Opacité des touches" setting (the gear stays outside)
++    DmOdPad *_fxRing, *_fxKnob, *_fxHint;          // the field's floating stick and its resting hint
++    DmOdPad *_fxArm[4]; UIImageView *_fxArrow[4];  // the D-pad's arms: up, right, down, left
++    UIView *_fxHub;                                // the D-pad's centre: a faint square that ties the four arms into one control
++    UIView *_fxOk; UIImageView *_fxOkIcon; UILabel *_fxOkText; CAGradientLayer *_fxOkFill;   // "Valider" (A)
++    UIView *_fxPanel; NSMutableArray<DmFfxPlate *> *_fxKeys; uint32_t _fxKeyBits[8]; int _fxKeyN;   // the drawer of rare keys and what each holds (FX_WALK: the Marcher toggle)
++    CGPoint _fxStickO, _fxPadC; CGFloat _fxR;      // the stick's origin (where the thumb landed), the D-pad's centre, the stick ring's radius
++    CGPoint _fxHintC;                              // where the stick hint rests
++    UITouch *_fxStickT, *_fxGearT;                 // the finger on the stick, on the gear
++    NSMapTable<UITouch *, NSNumber *> *_fxDir;     // the keys each finger on the D-pad holds
++    uint32_t _fxSent;                              // the keys dm_ffx_key holds now
++    int _fxUses, _fxCtxShown;                      // how many times the stick was grabbed this session; the context the controls were laid out for
++    BOOL _fxDrawer, _fxWalk, _fxHidden, _fxGearDone, _fxOkHidden;   // drawer open; Marcher (B held) on; "Manette à l'écran: Masquée"; the gear's long press fired; Valider hidden for an overdrive control
++    NSTimer *_fxGearTimer; NSTimeInterval _fxGearT0;
++    int _fxWalkIdx;                                // the drawer key that is the Marcher toggle, -1 none
+ }
+ 
+ static UIColor *k_idle, *k_on, *k_line, *k_ringFill, *k_text, *k_textOn;
+@@ -212,14 +394,47 @@ - (instancetype)initWithFrame:(CGRect)f {
+         _menu = [DmMenuButton buttonWithType:UIButtonTypeCustom];
+         _menu.backgroundColor = k_idle; _menu.layer.borderColor = k_line.CGColor; _menu.layer.borderWidth = 1.5;
+         _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.2; _menu.layer.shadowRadius = 3; _menu.layer.shadowOffset = CGSizeMake(0, 1);
+-        _menu.tintColor = k_text; _menu.accessibilityLabel = @"Menu";
++        // Its VoiceOver name: not "Menu", FINAL FANTASY X's Menu key's (k_fb); in French "Réglages" (the game language, DM_LANG, as DmText reads it), else "Settings"
++        const char *lang = getenv("DM_LANG");
++        _menu.tintColor = k_text; _menu.accessibilityLabel = lang && !strncmp(lang, "fr", 2) && (!lang[2] || lang[2] == '-' || lang[2] == '_') ? @"Réglages" : @"Settings";
+         _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
+         __weak DmGamepad *weakSelf = self;
+         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
+         [self addSubview:_menu];
++        if (ffxZones()) {   // FINAL FANTASY X's buttons, under the menu button; what the game shows is polled, also while a finger is down
++            _ffxDown = [NSMapTable strongToStrongObjectsMapTable];
++            BOOL big = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
++            _fxDeck = [[UIView alloc] initWithFrame:self.bounds]; _fxDeck.userInteractionEnabled = NO; _fxDeck.hidden = YES;
++            _fxDeck.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++            [self insertSubview:_fxDeck belowSubview:_menu];
++            for (int i = 0; i < FB_N; i++) {
++                _fb[i] = [DmFfxPlate new]; _fb[i].big = big; _fb[i].trailing = k_fb[i].trailing; [_fb[i] setTitle:k_fb[i].title symbol:k_fb[i].symbol];
++                if (k_fb[i].label) _fb[i].accessibilityLabel = k_fb[i].label;
++                [_fxDeck addSubview:_fb[i]];
++            }
++            [self fxBuild];
++            _menuFill = [CAGradientLayer layer]; _menuFill.hidden = YES; [_menu.layer insertSublayer:_menuFill atIndex:0];
++            _moon = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:@"moon.zzz.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]
++                                                        imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.8] renderingMode:UIImageRenderingModeAlwaysOriginal]];
++            _moon.userInteractionEnabled = NO; _moon.hidden = YES; _moon.accessibilityLabel = @"Rencontres aléatoires coupées";
++            [self addSubview:_moon];
++            _ffxCtx = dm_ffx_context(); _ffxEnc = dm_ffx_encounters(); _ffxFront = -1;
++            __weak typeof(self) weak = self;
++            NSTimer *poll = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *tm) {
++                typeof(self) me = weak; if (!me) { [tm invalidate]; return; }
++                [me ffxPoll];
++            }];
++            [NSRunLoop.mainRunLoop addTimer:poll forMode:NSRunLoopCommonModes];
++            _odViews = [NSMutableArray array]; _odKeys = [NSMutableArray array];
++            NSTimer *od = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tm) {   // the overdrive inputs, faster: an input lasts a few seconds
++                typeof(self) me = weak; if (!me) { [tm invalidate]; return; }
++                [me odPoll];
++            }];
++            [NSRunLoop.mainRunLoop addTimer:od forMode:NSRunLoopCommonModes];
++        }
+         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
+-        if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
++        if (l == 2 && dm_opmode() != 0 && !ffxZones()) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it); FINAL FANTASY X's gestures need no touch screen in the game
+         _full = l == 1; _tap = l == 2;
+         [self applyLayout];
+         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+@@ -237,17 +452,19 @@ - (void)applyLayout {   // show / hide the controls for the current layout
+     for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (fullOnly(b) && !_full);
+     _ring.hidden = _knob.hidden = _tap;
+     [CATransaction commit];
++    [self styleMenu];
++    [self ffxUpdate:NO];
+ }
+ - (int)padLayout { return _tap ? 2 : _full ? 1 : 0; }
+ - (void)setPadLayout:(int)l {   // the in-game menu's pick: release every touch first (no key stays held), save, lay out again
+-    if (l == 2 && dm_opmode() != 0) l = 0;
++    if (l == 2 && dm_opmode() != 0 && !ffxZones()) l = 0;
+     [self reset];
+     _full = l == 1; _tap = l == 2;
+     [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:k_layout_key];
+     [self applyLayout]; [self setNeedsLayout];
+ }
+ - (void)opmodeChanged {   // docked: the Tap layout goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
+-    if (!_tap || dm_opmode() == 0) return;
++    if (!_tap || dm_opmode() == 0 || ffxZones()) return;
+     [self reset]; _tap = NO; _full = NO; [self applyLayout]; [self setNeedsLayout];
+ }
+ - (void)setTouchFeedback:(BOOL)on {
+@@ -314,7 +531,7 @@ - (CGPoint)clickCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; CGFloa
+ - (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
+     CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0));   // − on the left, + on the right
+     return CGRectMake(c.x - w / 2, c.y - h / 2, w, h); }
+-- (CGPoint)menuCenter { CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
++- (CGPoint)menuCenter { if ([self ffxStyled]) return _ffxGear; CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
+ 
+ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); }
+ - (CGFloat)buttonDistance:(int)b point:(CGPoint)p {
+@@ -338,9 +555,10 @@ - (int)btnAt:(CGPoint)p {   // Locked at touch-down; nearest normalized target w
+     }
+     return best;
+ }
+-- (CGFloat)menuDistance:(CGPoint)p { return dist(p, self.menuCenter) / MAX(K_MENU_R * self.u * 1.6, 22); }
++- (CGFloat)menuDistance:(CGPoint)p { return dist(p, self.menuCenter) / ([self ffxStyled] ? 22 : MAX(K_MENU_R * self.u * 1.6, 22)); }
+ - (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit circle unless a locked key's target is nearer (the drawn keys are hidden in Tap and with a controller)
+     CGFloat d = [self menuDistance:p]; if (d > 1) return NO;
++    if (_ffxOn && [self ffxStyled]) return NO;   // FINAL FANTASY X's full gamepad: the pad takes the gear's touches (a tap opens the menu, a long press shows / hides the gamepad)
+     if (_tap || _padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
+     int hit = [self btnAt:p];
+     return hit < 0 || d < [self buttonDistance:hit point:p];
+@@ -418,6 +636,8 @@ - (BOOL)gameBegin:(UITouch *)t {
+ int front_web_touch(void);
+ - (BOOL)controlAt:(CGPoint)p {
+     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
++    if (_odMode && [self odAt:p] >= 0) return YES;
++    if (_ffxOn && [self ffxAt:p] >= 0) return YES;
+     if (_tap) return NO;
+     if ([self btnAt:p] >= 0) return YES;
+     if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
+@@ -434,6 +654,9 @@ - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+     for (UITouch *t in ts) {
+         if (_padOff) { game |= [self gameBegin:t]; continue; }
+         CGPoint p = [t locationInView:self];
++        if (_ffxOn) { [self fxBegin:t at:p]; continue; }   // FINAL FANTASY X's full gamepad: its controls, or nothing (never the game's touch path)
++        if (_odMode) { int k = [self odAt:p]; if (k >= 0) { [self odDown:t index:k at:p]; continue; } }   // an overdrive control: its input at once
++        if (_ffxOn) { int k = [self ffxAt:p]; if (k >= 0) { [self ffxDown:t button:k]; continue; } }   // FINAL FANTASY X's buttons (they may lie outside the controls area)
+         if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }
+         int hit = _tap ? -1 : [self btnAt:p];   // the menu button took its own touches (menuTakes)
+         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
+@@ -451,6 +674,7 @@ - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+     }
+     if (game) [self pushGame];
+     [self recompute];
++    if (_fb[0]) [self fxSync];
+ }
+ - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+     BOOL game = NO;
+@@ -461,23 +685,909 @@ - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
+                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+         else if (c == C_GAME) game = YES;
++        else if (c == C_FFX) [self ffxMove:t button:(int)(v >> 8)];
++        else if (c == C_OD && (v >> 8) == OD_IDX_STICK) [self odStickTo:p];
++        else if (c == C_FX) [self fxMove:t kind:(int)(v >> 8) at:p];
+     }
+     if (game) [self pushGame];
+     [self recompute];
++    if (_fb[0]) [self fxSync];
+ }
+ - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
+     BOOL game = NO;
+     for (UITouch *t in ts) {
+         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
+         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
+-        [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
++        if ((v & 0xff) == C_FFX) [self ffxUp:t button:(int)(v >> 8) fire:ended];
++        if ((v & 0xff) == C_OD) [self odUp:t index:(int)(v >> 8)];
++        if ((v & 0xff) == C_FX) [self fxEnd:t kind:(int)(v >> 8) ended:ended];
++        [_owner removeObjectForKey:t]; [_fxDir removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
+     }
+     if (game) [self pushGame];
+     [self recompute];
++    if (_fb[0]) [self fxSync];
+ }
+ - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
+ - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
+-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
++- (void)reset { if (_odViews) [self odReleaseAll]; if (_fb[0]) [self fxReleaseAll]; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
++
++// ---- FINAL FANTASY X's buttons ----
++// Which buttons, by what the game shows: the field has Menu, the random encounters switch and Passer (+, skips a scene); a menu Retour; a battle Relève (L), Retour
++// and Pause (+); a program of the collection the touch layer does not know (the launcher, X-2) every key a tap cannot give. Primary actions go right (under the right
++// thumb, Menu or Retour outermost), secondary ones left. left / right list them from the screen edge inward
++static unsigned ffxSet(int ctx, int left[3], int *nl, int right[3], int *nr) {
++    *nl = *nr = 0;
++    #define P(side, n, k) (side[(*n)++] = k)
++    switch (ctx) {
++    case 1: P(left, nl, FB_PAUSE); P(right, nr, FB_MENU); P(right, nr, FB_BACK); break;
++    case 2: P(left, nl, FB_PAUSE); P(right, nr, FB_BACK); break;   // the game's own pause screen counts as a menu: Pause there resumes
++    case 3: P(left, nl, FB_PAUSE); P(left, nl, FB_PARTY); P(right, nr, FB_DEFEND); P(right, nr, FB_BACK); break;   // Défense (X) where Menu sits on the field
++    case 0: P(left, nl, FB_PAUSE); P(right, nr, FB_MENU); P(right, nr, FB_BACK); break;
++    default: break;
++    }
++    #undef P
++    unsigned m = 0; for (int i = 0; i < *nl; i++) m |= 1u << left[i]; for (int i = 0; i < *nr; i++) m |= 1u << right[i];
++    return m;
++}
++- (BOOL)ffxStyled { return _fb[0] && _tap; }   // this game's Tap layout: the gear is a plate of the same family, placed by ffxLayout
++- (void)styleMenu {
++    if (!_fb[0]) return;
++    BOOL s = _tap;
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    _menuFill.hidden = !s;
++    if (s) {
++        _menuFill.colors = @[(id)[UIColor colorWithRed:38 / 255.0 green:44 / 255.0 blue:92 / 255.0 alpha:0.62].CGColor, (id)[UIColor colorWithRed:16 / 255.0 green:18 / 255.0 blue:44 / 255.0 alpha:0.62].CGColor];
++        _menu.backgroundColor = UIColor.clearColor; _menu.layer.borderWidth = 1; _menu.layer.borderColor = [UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.42].CGColor;
++        _menu.tintColor = [UIColor colorWithWhite:1 alpha:0.92]; _menu.layer.shadowOpacity = 0.28; _menu.layer.shadowRadius = 4;
++    } else {
++        _menu.backgroundColor = k_idle; _menu.layer.borderWidth = 1.5; _menu.layer.borderColor = k_line.CGColor;
++        _menu.tintColor = k_text; _menu.layer.shadowOpacity = 0.2; _menu.layer.shadowRadius = 3;
++    }
++    [CATransaction commit];
++    [self setNeedsLayout];
++}
++- (void)ffxMoon { _moon.hidden = !([self ffxStyled] && _ffxEnc == 0); }
++- (void)ffxPoll {
++    int c = dm_ffx_context(), e = dm_ffx_encounters();
++    if (c == _ffxCtx && e == _ffxEnc) return;
++    _ffxCtx = c; _ffxEnc = e; [self ffxUpdate:YES];
++}
++- (void)ffxUpdate:(BOOL)animated {   // which buttons are live, and tell the host who takes their touches
++    if (!_fb[0]) return;
++    BOOL on = _tap && !_padOff && _ffxCtx >= 0;
++    int front = on ? 2 : 0;
++    if (front != _ffxFront) { _ffxFront = front; dm_ffx_front_buttons(front); LOG("front end: FINAL FANTASY X full gamepad %s", on ? "on (the host ignores touches on the picture)" : "off"); }
++    if (!on || _ffxCtx != _fxCtxShown) [self fxReleaseAll];   // a new context (or the pad going): every held key, the stick and Marcher are let go, the drawer shuts
++    _fxCtxShown = on ? _ffxCtx : -9;
++    _ffxOn = on;
++    [self fxVisibility];
++    [self ffxMoon];
++    [self odPoll];
++    int l[3], r[3], nl, nr; unsigned m = on ? ffxSet(_ffxCtx, l, &nl, r, &nr) : 0;
++    if (on) m |= 1u << FB_MORE | (_ffxCtx == 2 ? 1u << FB_PREV | 1u << FB_NEXT : 0);   // Perso ◀ / ▶ only where ffxLayout finds room
++    for (int i = 0; i < FB_N; i++) _fb[i].wanted = (m >> i) & 1;
++    [self ffxLayout:animated];
++    [self fxLayout];
++}
++// Where: in the free band around the picture when the screen leaves one (inside the safe area), else over the picture's sides.
++//   bottom band >= 44 points (iPhone Duo unfolded, iPad): one row, vertically centred in it (near its bottom when it is tall);
++//   else side bands >= 56 points (iPhone in landscape): a column in each, around 62 % of the height (thumb reach), below the camera housing on its side; capsules
++//     when they fit the band, else compact plates (icon above a small label);
++//   else (the picture fills the screen): lighter plates at the right and left edges, 45 to 60 % of the height, clear of the battle commands (bottom left) and the party panel (bottom right).
++// The gear goes in the top band, else at the top of the right side band, else the top right corner
++- (void)ffxLayout:(BOOL)animated {
++    CGRect B = self.bounds, g = _layout.game; UIEdgeInsets in = self.safeAreaInsets; CGRect safe = UIEdgeInsetsInsetRect(B, in);
++    if (B.size.width <= 0 || B.size.height <= 0) return;
++    int L[3], R[3], nl = 0, nr = 0; if (_ffxOn) ffxSet(_ffxCtx, L, &nl, R, &nr);
++    CGFloat H = _fb[0].big ? 38 : 34, gap = 12, margin = 16;
++    CGFloat edgeL = MAX(CGRectGetMinX(safe), CGRectGetMinX(B) + margin), edgeR = MIN(CGRectGetMaxX(safe), CGRectGetMaxX(B) - margin);
++    CGFloat bottom = CGRectGetMaxY(safe) - CGRectGetMaxY(g), top = CGRectGetMinY(g) - CGRectGetMinY(safe);
++    CGFloat sideL = CGRectGetMinX(g) - CGRectGetMinX(B), sideR = CGRectGetMaxX(B) - CGRectGetMaxX(g);
++    CGRect frs[FB_N], *fr = frs; for (int i = 0; i < FB_N; i++) fr[i] = CGRectNull;   // fr: the blocks below run at once (animations), a pointer may go in
++    BOOL compact = NO, over = NO;
++    for (int i = 0; i < FB_N; i++) _fb[i].compact = NO;
++    if (CGRectIsEmpty(g)) bottom = top = sideL = sideR = 0;
++    CGFloat moreW = H + 10;   // the drawer's "•••": a short capsule
++    // The bottom inset is the home indicator's, which sits mid-screen: a row whose two groups stay clear of the middle third may use the whole band under the picture,
++    // down to the screen's edge, from 40 points (iPhone Duo unfolded: 67 points, 33 of them above the inset; folded: 43). There the groups sit 16 points from the screen's
++    // sides: a side inset is for a camera housing at mid-height of that side, not for the bottom corners
++    CGFloat full = CGRectIsEmpty(g) ? 0 : CGRectGetMaxY(B) - CGRectGetMaxY(g), wl = 0, wr = 0;
++    for (int i = 0; i < nl; i++) wl += _fb[L[i]].fitWidth + (i ? gap : 0);
++    for (int i = 0; i < nr; i++) wr += _fb[R[i]].fitWidth + (i ? gap : 0);
++    CGFloat lowL = CGRectGetMinX(B) + margin, lowR = CGRectGetMaxX(B) - margin;
++    BOOL clearOfIndicator = lowL + wl <= ceil(CGRectGetMidX(B) - B.size.width / 6) && lowR - wr >= floor(CGRectGetMidX(B) + B.size.width / 6);
++    BOOL low = bottom < 44 && in.bottom > 0 && full >= 40 && clearOfIndicator;
++    if (low) { bottom = full; edgeL = lowL; edgeR = lowR; }
++    int mode = bottom >= 44 || low ? 0 : MIN(sideL, sideR) >= 56 ? 1 : 2;
++    NSString *why = [NSString stringWithFormat:@"%s: view %.0fx%.0f, insets %.0f/%.0f/%.0f/%.0f, bands top %.0f bottom %.0f sides %.0f/%.0f, groups %.0f + %.0f wide, under the picture %.0f", mode == 0 ? "bottom band" : mode == 1 ? "side bands" : "over the picture",
++                     B.size.width, B.size.height, in.top, in.left, in.bottom, in.right, top, bottom, sideL, sideR, wl, wr, full];
++    static NSString *lastWhy; if (![why isEqual:lastWhy]) { lastWhy = why; LOG("front end: FINAL FANTASY X buttons, %s", why.UTF8String); }
++    if (mode == 0) {
++        CGFloat cy = bottom > 120 ? CGRectGetMaxY(low ? B : safe) - 60 : CGRectGetMaxY(g) + bottom / 2;
++        CGFloat x = edgeL;
++        for (int i = 0; i < nl; i++) { CGFloat w = _fb[L[i]].fitWidth; fr[L[i]] = CGRectMake(x, cy - H / 2, w, H); x += w + gap; }
++        x = edgeR;
++        for (int i = 0; i < nr; i++) { CGFloat w = _fb[R[i]].fitWidth; x -= w; fr[R[i]] = CGRectMake(x, cy - H / 2, w, H); x -= gap; }
++        CGFloat gearR = MIN(CGRectGetMaxX(safe), CGRectGetMaxX(B) - margin);   // the gear keeps to the safe area
++        _ffxGear = top >= 44 ? CGPointMake(gearR - H / 2, CGRectGetMinY(g) - top / 2) : CGPointMake(gearR - H / 2, CGRectGetMinY(safe) + 12 + H / 2);
++    } else if (mode == 1) {
++        CGFloat x0L = CGRectGetMinX(B) + 12, x1L = CGRectGetMinX(g) - 6, x0R = CGRectGetMaxX(g) + 6, x1R = CGRectGetMaxX(B) - 12;
++        CGFloat avail = MIN(x1L - x0L, x1R - x0R), widest = 0;
++        for (int i = 0; i < nl; i++) widest = MAX(widest, _fb[L[i]].fitWidth);
++        for (int i = 0; i < nr; i++) widest = MAX(widest, _fb[R[i]].fitWidth);
++        compact = widest > avail;
++        for (int i = 0; i < FB_MORE; i++) _fb[i].compact = compact;
++        CGFloat h = compact ? _fb[0].plateH : H, cw = MIN(avail, 72);
++        int n = MAX(nl, nr); CGFloat colH = n * h + (n - 1) * gap;
++        CGFloat cy = CGRectGetMinY(B) + B.size.height * 0.62;
++        // the camera housing sits mid-edge on the side of the phone's top, inside that side's safe inset; the columns keep level, both below it
++        UIInterfaceOrientation o = self.window.windowScene.effectiveGeometry.interfaceOrientation;
++        BOOL housing = (in.left > 0 && o != UIInterfaceOrientationLandscapeLeft) || (in.right > 0 && o != UIInterfaceOrientationLandscapeRight);
++        if (housing) cy = MAX(cy, CGRectGetMidY(B) + 70 + 8 + colH / 2);
++        cy = MIN(cy, CGRectGetMaxY(B) - MAX(in.bottom, 12) - colH / 2);
++        CGFloat y = cy - colH / 2, cxL = (x0L + x1L) / 2, cxR = (x0R + x1R) / 2;
++        for (int i = 0; i < nl; i++) { CGFloat w = compact ? cw : _fb[L[i]].fitWidth; fr[L[i]] = CGRectMake(round(cxL - w / 2), y + i * (h + gap), w, h); }
++        for (int i = 0; i < nr; i++) { int k = R[nr - 1 - i]; CGFloat w = compact ? cw : _fb[k].fitWidth; fr[k] = CGRectMake(round(cxR - w / 2), y + (n - nr + i) * (h + gap), w, h); }   // bottom-aligned, the outermost (primary) lowest, nearest the thumb
++        _ffxGear = CGPointMake(round(cxR), CGRectGetMinY(B) + MAX(in.top, 12) + 4 + H / 2);
++    } else {
++        over = YES;
++        // each column centred at 54 % of the picture's height: below the battle's turn order (top right, down to about 45 %), above the commands and the party panel (from about 68 %)
++        CGRect pic = CGRectIsEmpty(g) ? B : CGRectIntersection(g, B); CGFloat mid = CGRectGetMinY(pic) + pic.size.height * 0.54;
++        CGFloat yl = round(mid - (nl * H + (nl - 1) * gap) / 2), yr = round(mid - (nr * H + (nr - 1) * gap) / 2);
++        for (int i = 0; i < nl; i++) { CGFloat w = _fb[L[i]].fitWidth; fr[L[i]] = CGRectMake(edgeL, yl + i * (H + gap), w, H); }
++        for (int i = 0; i < nr; i++) { int k = R[nr - 1 - i]; CGFloat w = _fb[k].fitWidth; fr[k] = CGRectMake(edgeR - w, yr + i * (H + gap), w, H); }
++        _ffxGear = CGPointMake(edgeR - H / 2, CGRectGetMinY(safe) + 12 + H / 2);
++    }
++    // The drawer's "•••" and the menus' Perso ◀ / ▶. In the bottom band they follow the left group (Pause, Relève), "•••" first, clear of the home indicator (its
++    // middle 192 points) when the band reaches the screen's bottom, else of the right group; Perso ◀ / ▶ only if they fit there too (else the drawer has them).
++    // "•••" keeps one place per screen shape: in the band only if it fits there beside the widest left group (the battle's Pause and Relève). Otherwise (no room
++    // there, side bands, no band) it mirrors the gear at the top left, where the camera housing never is, and Perso ◀ / ▶ stay in the drawer
++    if (_ffxOn) {
++        CGFloat gearY = _ffxGear.y, xs = edgeL;
++        BOOL placed = NO;
++        if (mode == 0) {
++            CGFloat widest = _fb[FB_PAUSE].fitWidth + gap + _fb[FB_PARTY].fitWidth;
++            CGFloat cy = CGRectGetMidY(fr[L[0]]), x = edgeL + wl + gap, limit = low ? CGRectGetMidX(B) - 96 : MIN(edgeR - wr - 24, CGRectGetMidX(B) - 20);
++            if (x + moreW <= limit && edgeL + widest + gap + moreW <= (low ? limit : CGRectGetMidX(B) - 20)) {
++                fr[FB_MORE] = CGRectMake(x, cy - H / 2, moreW, H); placed = YES;
++                CGFloat wp = _fb[FB_PREV].fitWidth, wn = _fb[FB_NEXT].fitWidth, x2 = x + moreW + 20;
++                if (x2 + wp + 8 + wn <= limit) { fr[FB_PREV] = CGRectMake(x2, cy - H / 2, wp, H); fr[FB_NEXT] = CGRectMake(x2 + wp + 8, cy - H / 2, wn, H); }
++            }
++        }
++        if (!placed) {
++            if (mode == 1) xs = round((CGRectGetMinX(B) + 12 + CGRectGetMinX(g) - 6) / 2) - moreW / 2;
++            else xs = CGRectGetMinX(B) + margin + (in.left > 0 && in.left == in.right ? in.left : 0);   // an asymmetric inset is the camera housing's, mid-edge
++            fr[FB_MORE] = CGRectMake(xs, gearY - H / 2, moreW, H);
++        }
++    }
++    unsigned shown = 0;
++    for (int i = 0; i < FB_N; i++) {
++        DmFfxPlate *p = _fb[i]; p.over = over;
++        if (!p.wanted || CGRectIsNull(fr[i])) continue;
++        shown |= 1u << i;
++        if (p.alpha == 0 || !animated) [UIView performWithoutAnimation:^{ p.bounds = CGRectMake(0, 0, fr[i].size.width, fr[i].size.height); p.center = CGPointMake(CGRectGetMidX(fr[i]), CGRectGetMidY(fr[i])); [p layoutIfNeeded]; }];
++    }
++    _ffxShown = shown;
++    void (^place)(void) = ^{
++        for (int i = 0; i < FB_N; i++) { DmFfxPlate *p = self->_fb[i];
++            if (!((shown >> i) & 1)) { p.alpha = 0; continue; }
++            p.bounds = CGRectMake(0, 0, fr[i].size.width, fr[i].size.height); p.center = CGPointMake(CGRectGetMidX(fr[i]), CGRectGetMidY(fr[i])); p.alpha = p.rest;
++            [p layoutIfNeeded];
++        }
++    };
++    if (animated) [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:place completion:nil];
++    else [UIView performWithoutAnimation:place];
++}
++- (CGRect)ffxTarget:(int)k {   // at least 44 x 44 points, a little wider than the plate (neighbours stay 12 points apart, so targets never overlap)
++    DmFfxPlate *p = _fb[k]; CGPoint c = p.center; CGSize s = p.bounds.size;
++    CGFloat w = MAX(s.width + 8, 44), h = MAX(s.height, 44);
++    return CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
++}
++- (int)ffxAt:(CGPoint)p {
++    int best = -1; CGFloat bd = CGFLOAT_MAX;
++    for (int i = 0; i < FB_N; i++) if ((_ffxShown >> i) & 1) {
++        CGRect r = [self ffxTarget:i];
++        if (CGRectContainsPoint(r, p)) { CGFloat d = dist(p, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r))); if (d < bd) { bd = d; best = i; } }
++    }
++    return best;
++}
++// A plate holds its key while the finger is on it (the game reads held keys: B held walks, a held arrow repeats): down as the finger lands, up as it lifts,
++// is cancelled or slides off (coming back presses again). "•••" opens or shuts the drawer as the finger lands
++- (void)ffxDown:(UITouch *)t button:(int)k {
++    [_owner setObject:@(C_FFX | (uint64_t)k << 8) forKey:t];
++    [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
++    if (k == FB_MORE) { [self fxSetDrawer:!_fxDrawer]; return; }
++    LOG("front end: FINAL FANTASY X plate %s held", _fb[k].accessibilityLabel.UTF8String);
++}
++- (BOOL)ffxStillOn:(UITouch *)t button:(int)k { return CGRectContainsPoint(CGRectInset([self ffxTarget:k], -12, -12), [t locationInView:self]); }
++- (void)ffxMove:(UITouch *)t button:(int)k { (void)t; (void)k; }   // fxSync follows the finger
++- (void)ffxUp:(UITouch *)t button:(int)k fire:(BOOL)ended { (void)t; (void)k; (void)ended; }
++
++// ---- FINAL FANTASY X's full gamepad (the Tap layout of this game; dm_ffx_front_buttons(2): the host ignores every touch on the picture) ----
++// Every key the game uses, on screen, named by what it does, in the plates' family, sized on one unit u (min(height / 430, width / 900) in [0.74, 1.05], times the
++// "Taille des touches" setting; touch targets never under 44 points):
++//   left thumb: on the field a floating stick (it appears where the thumb lands in the left 45 % of the screen; a faint ring shows where, until it was used three
++//     times); elsewhere a fixed D-pad (four arrow keys in a cross, a finger slides between them, between two arms presses both);
++//   right thumb: "Valider" (A), round, its word following the context (Parler on the field);
++//   rare keys: a drawer opened by "•••" beside Pause, its keys held while touched ("Marcher" on the field is a toggle that keeps B held);
++//   the plates hold their key while touched. A touch on nothing is dropped. The whole layer's opacity is a setting, and the gamepad can be hidden (setting, or a long
++//   press on the gear): then only the gear shows, faded, and touches still do nothing.
++// Placement: the D-pad and Valider at 54 % of the picture's height at the screen's sides (on a side band's border with the picture), each moved the least it takes
++// to clear the plates, the gear, the camera housing (mid-edge on its side, assumed no deeper than 48 points even where the safe inset is larger: iPhone Duo folded,
++// 84), and the game's own boxes: the battle command list (lower left) and the help line (top) for the D-pad, the party panel (lower right), the turn order (top
++// right) and the help line for Valider; then they are levelled with each other when one can take the other's height. A tablet (fxTablet): no higher than 300
++// points above the bottom in landscape, and held upright in the band under the picture at its lower corners (fxLayout)
++enum { FX_STICK = 1, FX_DPAD, FX_OK, FX_GEAR, FX_KEY = 16 };
++static NSString *const k_fx_action_symbol = @"hand.tap.fill";   // Valider's symbol on the field, where its word is "Action"
++static const CGFloat k_fx_size[3] = {1, 0.85, 1.15}, k_fx_alpha[4] = {1, 0.7, 0.45, 0.25};
++static NSString *const k_fx_pref[3] = {@"DmFfxPadSize", @"DmFfxPadOpacity", @"DmFfxPadHidden"};
++static int fxPref(int i) { NSInteger v = [NSUserDefaults.standardUserDefaults integerForKey:k_fx_pref[i]]; int n = i == 0 ? 3 : i == 1 ? 4 : 2; return v < 0 || v >= n ? 0 : (int)v; }
++static UIColor *fxRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) { return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a]; }
++typedef struct { uint32_t key; NSString *title, *symbol, *label; BOOL toggle; } FxKeySpec;
++static int fxDrawerSpecs(int ctx, FxKeySpec *o) {
++    int n = 0;
++    #define K(k, t, s, l, tg) do { o[n].key = k; o[n].title = t; o[n].symbol = s; o[n].label = l; o[n].toggle = tg; n++; } while (0)
++    switch (ctx) {
++    case 2: K(DM_BTN_L, @"Perso", @"arrowtriangle.left.fill", @"Perso ◀", NO); K(DM_BTN_R, @"Perso", @"arrowtriangle.right.fill", @"Perso ▶", NO);
++            K(DM_BTN_ZL, @"Page", @"arrowtriangle.up.fill", @"Page ▲", NO); K(DM_BTN_ZR, @"Page", @"arrowtriangle.down.fill", @"Page ▼", NO);
++            K(DM_BTN_MINUS, @"Aide", nil, @"Aide", NO); K(DM_BTN_X, @"État", nil, @"État", NO); break;
++    case 3: K(DM_BTN_R, @"CTB", nil, @"CTB", NO); K(DM_BTN_ZL, @"Page", @"arrowtriangle.up.fill", @"Page ▲", NO); K(DM_BTN_ZR, @"Page", @"arrowtriangle.down.fill", @"Page ▼", NO);
++            K(DM_BTN_MINUS, @"Aide", nil, @"Aide", NO); K(DM_BTN_Y, @"Passer", nil, @"Passer", NO); break;
++    case 1: K(DM_BTN_MINUS, @"Aide", nil, @"Aide", NO); K(DM_BTN_Y, @"Passer", nil, @"Passer", NO); K(DM_BTN_B, @"Marcher", nil, @"Marcher", YES); break;
++    case 0: K(DM_BTN_L, @"L", nil, @"L", NO); K(DM_BTN_R, @"R", nil, @"R", NO); K(DM_BTN_ZL, @"ZL", nil, @"ZL", NO); K(DM_BTN_ZR, @"ZR", nil, @"ZR", NO);
++            K(DM_BTN_Y, @"Y", nil, @"Y", NO); K(DM_BTN_MINUS, @"−", nil, @"−", NO); break;
++    default: break;
++    }
++    #undef K
++    return n;
++}
++- (void)fxBuild {
++    _fxDir = [NSMapTable strongToStrongObjectsMapTable]; _fxKeys = [NSMutableArray array]; _fxCtxShown = -9; _fxWalkIdx = -1;
++    UIColor *base = fxRGBA(20, 22, 40, 0.45), *line = fxRGBA(190, 200, 255, 0.5);
++    _fxHint = [[DmOdPad alloc] initWithFill:base pressedAlpha:0.45 border:line width:1.5]; _fxHint.accessibilityLabel = @"Repère du stick"; _fxHint.layer.shadowOpacity = 0;
++    _fxRing = [[DmOdPad alloc] initWithFill:base pressedAlpha:0.45 border:line width:1.5]; _fxRing.accessibilityLabel = @"Stick";
++    _fxKnob = [[DmOdPad alloc] initWithFill:fxRGBA(210, 220, 255, 0.75) pressedAlpha:0.9 border:[UIColor colorWithWhite:1 alpha:0.6] width:1]; _fxKnob.layer.shadowOpacity = 0.3;
++    static NSString *const arrows[4] = {@"arrowtriangle.up.fill", @"arrowtriangle.right.fill", @"arrowtriangle.down.fill", @"arrowtriangle.left.fill"};
++    static NSString *const names[4] = {@"Croix haut", @"Croix droite", @"Croix bas", @"Croix gauche"};
++    for (int i = 0; i < 4; i++) {
++        _fxArm[i] = [[DmOdPad alloc] initWithFill:fxRGBA(20, 22, 40, 0.55) pressedAlpha:0.85 border:fxRGBA(190, 200, 255, 0.45) width:1];
++        _fxArm[i].accessibilityLabel = names[i]; _fxArm[i].layer.shadowOpacity = 0.28; _fxArm[i].layer.shadowRadius = 4; _fxArm[i].layer.shadowOffset = CGSizeMake(0, 1);
++        _fxArrow[i] = [UIImageView new]; _fxArrow[i].contentMode = UIViewContentModeCenter; _fxArrow[i].accessibilityIdentifier = arrows[i];
++        [_fxArm[i] addSubview:_fxArrow[i]];
++    }
++    _fxHub = [UIView new]; _fxHub.userInteractionEnabled = NO; _fxHub.backgroundColor = fxRGBA(20, 22, 40, 0.32); _fxHub.layer.cornerCurve = kCACornerCurveContinuous;
++    _fxOk = [UIView new]; _fxOk.userInteractionEnabled = NO; _fxOk.accessibilityLabel = @"Valider";
++    _fxOkFill = [CAGradientLayer layer]; [_fxOk.layer addSublayer:_fxOkFill];
++    _fxOk.layer.borderWidth = 1.5; _fxOk.layer.borderColor = fxRGBA(190, 200, 255, 0.55).CGColor;
++    _fxOk.layer.shadowColor = UIColor.blackColor.CGColor; _fxOk.layer.shadowOpacity = 0.28; _fxOk.layer.shadowRadius = 4; _fxOk.layer.shadowOffset = CGSizeMake(0, 1);
++    _fxOkIcon = [UIImageView new]; _fxOkIcon.contentMode = UIViewContentModeCenter; _fxOkText = [UILabel new]; _fxOkText.textAlignment = NSTextAlignmentCenter;
++    [_fxOk addSubview:_fxOkIcon]; [_fxOk addSubview:_fxOkText];
++    _fxPanel = [UIView new]; _fxPanel.userInteractionEnabled = NO; _fxPanel.accessibilityLabel = @"Tiroir";
++    _fxPanel.backgroundColor = fxRGBA(12, 14, 32, 0.72); _fxPanel.layer.borderWidth = 1; _fxPanel.layer.borderColor = fxRGBA(190, 200, 255, 0.35).CGColor;
++    _fxPanel.layer.cornerCurve = kCACornerCurveContinuous; _fxPanel.layer.shadowColor = UIColor.blackColor.CGColor; _fxPanel.layer.shadowOpacity = 0.35; _fxPanel.layer.shadowRadius = 8;
++    _fxPanel.layer.shadowOffset = CGSizeMake(0, 2);
++    for (UIView *v in @[_fxHub, _fxArm[0], _fxArm[1], _fxArm[2], _fxArm[3], _fxOk, _fxHint, _fxRing, _fxKnob, _fxPanel]) { v.alpha = 0; [_fxDeck addSubview:v]; }
++    _fxHidden = fxPref(2) == 1;
++}
++// A tablet (iPad, or any screen whose shorter side is 700 points or more; the iPhone Duo unfolded has 669): its unit does not follow the orientation, so an
++// iPad held upright keeps the thumb-sized keys it has in landscape (its width, under 900 points, would otherwise shrink them)
++- (BOOL)fxTablet { CGSize s = self.bounds.size; return _fb[0].big || MIN(s.width, s.height) >= 700; }
++- (CGFloat)fxU {
++    CGSize s = self.bounds.size; CGFloat u = MIN(s.height / 430.0, s.width / 900.0);
++    if (self.fxTablet) u = MIN(MIN(s.width, s.height) / 430.0, MAX(s.width, s.height) / 900.0);
++    return MIN(MAX(u, 0.74), 1.05) * k_fx_size[fxPref(0)];
++}
++- (void)fxVisibility {   // the setting's opacity on the whole layer (never the gear); hidden: only the gear, faded
++    if (!_fxDeck) return;
++    _fxHidden = fxPref(2) == 1;
++    _fxDeck.hidden = !_ffxOn || _fxHidden;
++    _fxDeck.alpha = k_fx_alpha[fxPref(1)];
++    CGFloat ga = _ffxOn && _fxHidden ? 0.35 : 1;
++    _menu.alpha = ga; _moon.alpha = ga;
++}
++- (void)fxSettingsChanged {   // the in-game menu's choices or the gear's long press
++    [self fxReleaseAll];
++    [self fxVisibility];
++    LOG("front end: FINAL FANTASY X gamepad: size %d, opacity %d, %s", fxPref(0), fxPref(1), _fxHidden ? "hidden" : "shown");
++    [self setNeedsLayout]; [self layoutIfNeeded];
++}
++- (void)fxReleaseAll {   // every key the full gamepad holds is let go (the touches then belong to nothing), the stick centred, Marcher off, the drawer shut
++    if (!_fxDeck) return;
++    NSMutableArray<UITouch *> *gone = [NSMutableArray array];
++    for (UITouch *t in _owner) { int c = (int)([_owner objectForKey:t].unsignedLongLongValue & 0xff); if (c == C_FFX || c == C_FX) [gone addObject:t]; }
++    for (UITouch *t in gone) [_owner removeObjectForKey:t];
++    [_fxDir removeAllObjects];
++    if (_fxStickT) { _fxStickT = nil; dm_ffx_stick(0, 0); [self fxStickFade]; }
++    _fxGearT = nil; [_fxGearTimer invalidate]; _fxGearTimer = nil;
++    _fxWalk = NO;
++    if (_fxDrawer) [self fxSetDrawer:NO];
++    [self fxSync];
++}
++
++// ---- Layout ----
++- (BOOL)fxPadShown { return _ffxOn && !_fxHidden && _ffxCtx != 1 && !self.fxPadYields; }
++// Whether a control's box r fits: inside the screen (and its top / bottom insets), off every avoid rect; a D-pad (cross: its key size) is tested by its five squares, not its box
++- (BOOL)fxFits:(CGRect)r cross:(CGFloat)k avoid:(const CGRect *)av count:(int)n {
++    CGRect B = self.bounds; UIEdgeInsets in = self.safeAreaInsets;
++    if (CGRectGetMinX(r) < CGRectGetMinX(B) + 4 || CGRectGetMaxX(r) > CGRectGetMaxX(B) - 4) return NO;
++    if (CGRectGetMinY(r) < CGRectGetMinY(B) + MAX(in.top, 4) || CGRectGetMaxY(r) > CGRectGetMaxY(B) - MAX(in.bottom, 4)) return NO;
++    CGRect parts[5] = {r}; int np = 1;
++    if (k > 0) {
++        CGFloat cx = CGRectGetMidX(r), cy = CGRectGetMidY(r), o = (r.size.width - k) / 2;
++        static const CGPoint at[5] = {{0, 0}, {0, -1}, {1, 0}, {0, 1}, {-1, 0}};
++        for (np = 0; np < 5; np++) parts[np] = CGRectMake(cx + at[np].x * o - k / 2, cy + at[np].y * o - k / 2, k, k);
++    }
++    for (int i = 0; i < n; i++) for (int j = 0; j < np; j++) if (CGRectIntersectsRect(parts[j], av[i])) return NO;
++    return YES;
++}
++// The nearest spot to want for a control of size sz: moved up or down, or inward (dir +1 rightward, -1 leftward; three times dearer), never outward
++- (CGPoint)fxPlace:(CGPoint)want size:(CGSize)sz cross:(CGFloat)k inward:(CGFloat)dir avoid:(const CGRect *)av count:(int)n {
++    CGPoint best = want; CGFloat bestC = CGFLOAT_MAX;
++    for (int dx = 0; dx <= 200; dx += 2) {
++        CGFloat cx = 9.0 * dx * dx; if (cx >= bestC) break;
++        for (int ady = 0; ady <= 300; ady += 2) {
++            CGFloat c = cx + (CGFloat)ady * ady; if (c >= bestC) break;
++            BOOL found = NO;
++            for (int sg = -1; sg <= 1 && !found; sg += 2) {
++                if (!ady && sg > 0) continue;
++                CGPoint p = CGPointMake(want.x + dir * dx, want.y + sg * ady);
++                if ([self fxFits:CGRectMake(p.x - sz.width / 2, p.y - sz.height / 2, sz.width, sz.height) cross:k avoid:av count:n]) { best = p; bestC = c; found = YES; }
++            }
++            if (found) break;
++        }
++    }
++    return best;
++}
++- (void)fxLayout {
++    if (!_fxDeck) return;
++    CGRect B = self.bounds; if (B.size.width <= 0 || B.size.height <= 0) return;
++    _fxDeck.frame = B;
++    CGFloat u = self.fxU, scale = MAX(self.traitCollection.displayScale, 1);
++    CGRect g = _layout.game, P = CGRectIsEmpty(g) ? B : CGRectIntersection(g, B);
++    CGFloat W = P.size.width, H = P.size.height;
++    UIEdgeInsets in = self.safeAreaInsets;
++    BOOL on = _ffxOn && !_fxHidden; int ctx = _ffxCtx;
++    // what to keep clear of
++    CGRect common[2 + FB_N + 1]; int nc = 0;
++    BOOL hl = NO, hr = NO;   // the camera housing's side: the larger inset when they differ (iPhone Duo folded), else by the orientation (iPhone in landscape)
++    if (in.left != in.right) { hl = in.left > in.right; hr = !hl; }
++    else if (in.left > 0) { UIInterfaceOrientation o = self.window.windowScene.effectiveGeometry.interfaceOrientation; hl = o != UIInterfaceOrientationLandscapeLeft; hr = o != UIInterfaceOrientationLandscapeRight; }
++    // its size: a Dynamic Island (48 points deep from the edge, 126 long) on an iPhone with equal side insets; a punch-hole camera (a 36-point square mid-edge) where
++    // only one side has an inset (iPhone Duo folded: Touch ID, no Face ID housing; its 84-point inset is far larger than such a camera); 8 points kept around either
++    CGFloat hd = in.left != in.right ? 36 : 48, hh = in.left != in.right ? 36 : 126;
++    if (hl) common[nc++] = CGRectMake(CGRectGetMinX(B), CGRectGetMidY(B) - hh / 2 - 8, hd + 8, hh + 16);
++    if (hr) common[nc++] = CGRectMake(CGRectGetMaxX(B) - hd - 8, CGRectGetMidY(B) - hh / 2 - 8, hd + 8, hh + 16);
++    for (int i = 0; i < FB_N; i++) if ((_ffxShown >> i) & 1) common[nc++] = CGRectInset(_fb[i].frame, -8, -8);
++    CGFloat gr = (_fb[0].big ? 38 : 34) / 2 + 8; common[nc++] = CGRectMake(_ffxGear.x - gr, _ffxGear.y - gr, 2 * gr, 2 * gr);
++    CGRect help = CGRectMake(CGRectGetMinX(P), CGRectGetMinY(P), W, 0.17 * H);
++    CGRect avP[2 + FB_N + 3], avO[2 + FB_N + 4]; int np = nc, no = nc;
++    memcpy(avP, common, sizeof(CGRect) * nc); memcpy(avO, common, sizeof(CGRect) * nc);
++    avP[np++] = help; avP[np++] = CGRectMake(CGRectGetMinX(B), CGRectGetMinY(P) + 0.75 * H, CGRectGetMinX(P) - CGRectGetMinX(B) + 0.33 * W, 0.25 * H);   // the battle command list
++    avO[no++] = help; avO[no++] = CGRectMake(CGRectGetMinX(P) + 0.62 * W, CGRectGetMinY(P) + 0.76 * H, CGRectGetMaxX(B) - CGRectGetMinX(P) - 0.62 * W, 0.24 * H);   // the party panel
++    avO[no++] = CGRectMake(CGRectGetMinX(P) + 0.85 * W, CGRectGetMinY(P) + 0.12 * H, 0.09 * W, 0.36 * H + 8);   // the turn order and the ZR under it
++    // the D-pad: 3 keys of 40 u across, 2 u apart
++    CGFloat k = round(40 * u), gp = round(2 * u), span = 3 * k + 2 * gp;
++    BOOL bandL = CGRectGetMinX(P) - CGRectGetMinX(B) >= 40, bandR = CGRectGetMaxX(B) - CGRectGetMaxX(P) >= 40;
++    CGFloat cy = round(CGRectGetMinY(P) + 0.54 * H);
++    // a tablet: no higher than 300 points above the screen's bottom (a 13-inch iPad's 54 % is 9 cm up, beyond the thumbs), the game's boxes allowing (fxPlace)
++    if (self.fxTablet) cy = MAX(cy, CGRectGetMaxY(B) - 300);
++    CGPoint wp = CGPointMake(MAX(bandL ? CGRectGetMinX(P) : 0, CGRectGetMinX(B) + 12 + span / 2), cy);
++    CGPoint cp = [self fxPlace:wp size:CGSizeMake(span, span) cross:k inward:1 avoid:avP count:np];
++    CGFloat d = round(66 * u);
++    CGPoint wo = CGPointMake(MIN(bandR ? CGRectGetMaxX(P) : CGFLOAT_MAX, CGRectGetMaxX(B) - 12 - d / 2), cy);
++    CGPoint co = [self fxPlace:wo size:CGSizeMake(d, d) cross:0 inward:-1 avoid:avO count:no];
++    if (fabs(cp.y - co.y) >= 1 && fabs(cp.y - co.y) <= 40) {   // level them (on the field too, so Valider never moves between contexts): the D-pad takes Valider's height, or Valider the D-pad's
++        if ([self fxFits:CGRectMake(cp.x - span / 2, co.y - span / 2, span, span) cross:k avoid:avP count:np]) cp.y = co.y;
++        else if ([self fxFits:CGRectMake(co.x - d / 2, cp.y - d / 2, d, d) cross:0 avoid:avO count:no]) co.y = cp.y;
++    }
++    // the stick: ring 104 u, knob 46 u; its hint rests at the picture's lower left
++    _fxR = round(52 * u); CGFloat kr = round(23 * u);
++    // A tablet held upright (or a tall window): the picture is a strip and a tall band lies under it. The hands hold the tablet's lower corners, so the D-pad and
++    // Valider go down into the band, mirrored at the same distance from the sides (the D-pad's outer edge on the plates' 16-point margin), level, just above
++    // the plates' row and the drawer that opens over it (two rows of keys at most: it never covers them); the stick's hint rests where the D-pad is. Only when
++    // they fit there 16 points clear of the picture; otherwise (landscape, where the bands are thin) the placement above stands
++    BOOL tall = NO;
++    if (!CGRectIsEmpty(g) && self.fxTablet) {
++        CGFloat rowTop = CGRectGetMaxY(B) - MAX(in.bottom, 12);
++        for (int i = 0; i < FB_N; i++) if (((_ffxShown >> i) & 1) && CGRectGetMinY(_fb[i].frame) >= CGRectGetMaxY(P) - 1) rowTop = MIN(rowTop, CGRectGetMinY(_fb[i].frame));
++        CGFloat hk = MAX(round(30 * u), 28), drawer = 2 * hk + 8 + 2 * 8, big = MAX(MAX(span, d), 2 * _fxR);
++        CGFloat y = round(rowTop - 8 - drawer - 12 - big / 2), x = round(CGRectGetMinX(B) + 16 + span / 2);
++        if (y - big / 2 >= CGRectGetMaxY(P) + 16) { tall = YES; cp = CGPointMake(x, y); co = CGPointMake(CGRectGetMaxX(B) - (x - CGRectGetMinX(B)), y); }
++    }
++    _fxPadC = cp;
++    CGPoint wh = CGPointMake(CGRectGetMinX(P) + 20 + _fxR, CGRectGetMaxY(P) - 20 - _fxR);
++    wh.x = MAX(wh.x, CGRectGetMinX(B) + 16 + _fxR);
++    _fxHintC = tall ? cp : [self fxPlace:wh size:CGSizeMake(2 * _fxR, 2 * _fxR) cross:0 inward:1 avoid:common count:nc];
++    BOOL stick = _fxStickT != nil;
++    [UIView performWithoutAnimation:^{
++        static const CGPoint dirs[4] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
++        for (int i = 0; i < 4; i++) {
++            DmOdPad *a = self->_fxArm[i];
++            a.bounds = CGRectMake(0, 0, k, k); a.center = CGPointMake(cp.x + dirs[i].x * (k + gp), cp.y + dirs[i].y * (k + gp));
++            a.layer.cornerRadius = round(k * 0.26);
++            UIImage *img = [[UIImage systemImageNamed:self->_fxArrow[i].accessibilityIdentifier withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:round(15 * u) weight:UIImageSymbolWeightSemibold]]
++                            imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.92] renderingMode:UIImageRenderingModeAlwaysOriginal];
++            self->_fxArrow[i].image = img; [self->_fxArrow[i] sizeToFit]; self->_fxArrow[i].center = CGPointMake(k / 2, k / 2);
++        }
++        self->_fxHub.bounds = CGRectMake(0, 0, k, k); self->_fxHub.center = cp; self->_fxHub.layer.cornerRadius = round(k * 0.26);
++        self->_fxOk.bounds = CGRectMake(0, 0, d, d); self->_fxOk.center = co; self->_fxOk.layer.cornerRadius = d / 2;
++        self->_fxOk.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self->_fxOk.bounds].CGPath;
++        self->_fxOkFill.frame = self->_fxOk.bounds; self->_fxOkFill.cornerRadius = d / 2;
++        // the field's A also picks up, opens chests and uses save spheres: "Action" with a hand; elsewhere "Valider" with a check mark
++        self->_fxOkIcon.image = [[UIImage systemImageNamed:ctx == 1 ? k_fx_action_symbol : @"checkmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:round(20 * u) weight:UIImageSymbolWeightBold]]
++                                 imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.95] renderingMode:UIImageRenderingModeAlwaysOriginal];
++        [self->_fxOkIcon sizeToFit];
++        NSString *word = ctx == 1 ? @"Action" : @"Valider";
++        self->_fxOkIcon.accessibilityIdentifier = ctx == 1 ? k_fx_action_symbol : @"checkmark";
++        self->_fxOkText.attributedText = [[NSAttributedString alloc] initWithString:word attributes:@{NSFontAttributeName: ffxFont(round(11 * u * 2) / 2), NSKernAttributeName: @0.2,
++            NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.92]}];
++        [self->_fxOkText sizeToFit];
++        self->_fxOkIcon.center = CGPointMake(d / 2, round(d * 0.42 * scale) / scale); self->_fxOkText.center = CGPointMake(d / 2, round(d * 0.72 * scale) / scale);
++        self->_fxOk.accessibilityValue = word;
++        self->_fxHint.bounds = CGRectMake(0, 0, 2 * self->_fxR, 2 * self->_fxR); self->_fxHint.layer.cornerRadius = self->_fxR; self->_fxHint.center = self->_fxHintC;
++        self->_fxRing.bounds = self->_fxHint.bounds; self->_fxRing.layer.cornerRadius = self->_fxR;
++        self->_fxKnob.bounds = CGRectMake(0, 0, 2 * kr, 2 * kr); self->_fxKnob.layer.cornerRadius = kr;
++        if (!stick) { self->_fxRing.center = self->_fxHintC; self->_fxKnob.center = self->_fxHintC; }
++    }];
++    [self fxPaintOk];
++    [self fxOdCheck];
++    BOOL padOn = self.fxPadShown, hint = on && ctx == 1 && !stick && _fxUses < 3;
++    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
++        for (int i = 0; i < 4; i++) self->_fxArm[i].alpha = padOn ? 1 : 0;
++        self->_fxHub.alpha = padOn ? 1 : 0;
++        self->_fxHint.alpha = hint ? self.fxHintAlpha : 0;
++        if (!stick) self->_fxRing.alpha = self->_fxKnob.alpha = 0;
++    } completion:nil];
++    [self fxLayoutDrawer];
++}
++- (void)fxPaintOk {
++    BOOL p = [self fxOkHeld];
++    CGFloat a = 0.6 + (p ? 0.18 : 0);
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    _fxOkFill.colors = @[(id)fxRGBA(38, 44, 92, a).CGColor, (id)fxRGBA(16, 18, 44, a).CGColor];
++    [CATransaction commit];
++}
++- (BOOL)fxOkHeld { for (UITouch *t in _owner) if ([_owner objectForKey:t].unsignedLongLongValue == (C_FX | (uint64_t)FX_OK << 8) && [self fxOkStillOn:t]) return YES; return NO; }
++// Valider gives way to an overdrive control: hidden while Tidus's or Wakka's yellow A is up, or while another overdrive control would overlap it
++- (void)fxOdCheck {
++    if (!_fxOk) return;
++    BOOL hide = NO;
++    if (_odMode) {
++        if (_odA) hide = YES;
++        CGRect r = CGRectInset(_fxOk.frame, -8, -8);
++        for (UIView *v in _odViews) if (CGRectIntersectsRect(v.frame, r)) hide = YES;
++    }
++    BOOL show = _ffxOn && !_fxHidden && !hide;
++    _fxOkHidden = !show;
++    if (!show) {   // a finger on it lets go
++        NSMutableArray *gone = [NSMutableArray array];
++        for (UITouch *t in _owner) if ([_owner objectForKey:t].unsignedLongLongValue == (C_FX | (uint64_t)FX_OK << 8)) [gone addObject:t];
++        if (gone.count) { for (UITouch *t in gone) [_owner removeObjectForKey:t]; [self fxSync]; }
++    }
++    CGFloat a = show ? 1 : 0;
++    if (_fxOk.alpha != a) [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{ self->_fxOk.alpha = a; } completion:nil];
++    // the D-pad gives way the same (an iPad held upright: Auron's row of keys, centred in the band under the picture, crosses it; the row has the arrows)
++    BOOL pad = self.fxPadShown;
++    if (!pad) {
++        NSMutableArray *gone = [NSMutableArray array];
++        for (UITouch *t in _owner) if ([_owner objectForKey:t].unsignedLongLongValue == (C_FX | (uint64_t)FX_DPAD << 8)) [gone addObject:t];
++        if (gone.count) { for (UITouch *t in gone) { [_owner removeObjectForKey:t]; [_fxDir removeObjectForKey:t]; } [self fxSync]; }
++    }
++    CGFloat pa = pad ? 1 : 0;
++    if (_fxHub.alpha != pa) [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
++        for (int i = 0; i < 4; i++) self->_fxArm[i].alpha = pa;
++        self->_fxHub.alpha = pa;
++    } completion:nil];
++}
++- (BOOL)fxPadYields {   // an overdrive control over the D-pad
++    if (!_odMode || !_fxArm[0]) return NO;
++    CGFloat h = (3 * _fxArm[0].bounds.size.width + 2 * round(2 * self.fxU)) / 2 + 8;
++    CGRect r = CGRectMake(_fxPadC.x - h, _fxPadC.y - h, 2 * h, 2 * h);
++    for (UIView *v in _odViews) if (CGRectIntersectsRect(v.frame, r)) return YES;
++    return NO;
++}
++- (CGFloat)fxHintAlpha { return CGRectIntersectsRect(_fxHint.frame, _layout.game) ? 0.25 : 0.5; }   // fainter over the picture than in a black band
++
++// ---- The drawer ----
++- (void)fxSetDrawer:(BOOL)open {
++    if (open == _fxDrawer && (!open || _fxKeys.count)) return;
++    NSMutableArray *gone = [NSMutableArray array];   // fingers on its keys let go
++    for (UITouch *t in _owner) { uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; if ((v & 0xff) == C_FX && (int)(v >> 8) >= FX_KEY) [gone addObject:t]; }
++    for (UITouch *t in gone) [_owner removeObjectForKey:t];
++    _fxDrawer = open;
++    for (DmFfxPlate *k in _fxKeys) [k removeFromSuperview];
++    [_fxKeys removeAllObjects]; _fxKeyN = 0; _fxWalkIdx = -1;
++    if (open) {
++        FxKeySpec all[8]; int na = fxDrawerSpecs(_ffxCtx, all), n = 0; FxKeySpec spec[8];
++        uint32_t outside = 0;   // a key shown outside the drawer (a plate: Perso ◀ / ▶ in a menu's band, Menu, Retour…) is not repeated in it; Marcher (a toggle) stays
++        for (int i = 0; i < FB_MORE; i++) if ((_ffxShown >> i) & 1) outside |= k_fb[i].key;
++        for (int i = FB_PREV; i < FB_N; i++) if ((_ffxShown >> i) & 1) outside |= k_fb[i].key;
++        for (int i = 0; i < na; i++) if (all[i].toggle || !(all[i].key & outside)) spec[n++] = all[i];
++        CGFloat ks = MAX(0.92 * self.fxU, 0.85);
++        for (int i = 0; i < n; i++) {
++            DmFfxPlate *p = [DmFfxPlate new]; p.scale = ks; p.trailing = spec[i].symbol != nil; [p setTitle:spec[i].title symbol:spec[i].symbol];
++            p.accessibilityLabel = spec[i].label; p.alpha = 1; [_fxPanel addSubview:p]; [_fxKeys addObject:p];
++            _fxKeyBits[i] = spec[i].key; if (spec[i].toggle) _fxWalkIdx = i;
++        }
++        _fxKeyN = n;
++        LOG("front end: FINAL FANTASY X drawer open (%d keys)", n);
++    }
++    [self fxLayoutDrawer];
++    [self fxSync];
++}
++- (void)fxLayoutDrawer {
++    BOOL open = _fxDrawer && _ffxOn && !_fxHidden && _fxKeys.count && ((_ffxShown >> FB_MORE) & 1);
++    if (open) {
++        CGFloat u = self.fxU, hk = MAX(round(30 * u), 28), gap = 8, pad = 8, kw = 64;
++        for (DmFfxPlate *p in _fxKeys) kw = MAX(kw, p.fitWidth);
++        int n = (int)_fxKeys.count, cols = n <= 3 ? n : n == 4 ? 2 : 3;
++        CGRect B = self.bounds, mf = _fb[FB_MORE].frame; UIEdgeInsets in = self.safeAreaInsets;
++        BOOL inBand = CGRectGetMinY(mf) >= CGRectGetMaxY(_layout.game) - 1;   // "•••" in the band under the picture: the panel opens above it, from the left group's edge
++        if (n == 4 && inBand) {   // four keys: one row when it stays above the band's left keys (it ends no further right than they do), else 2 x 2
++            CGFloat right = 0;
++            for (int i = 0; i < FB_N; i++) if (((_ffxShown >> i) & 1) && CGRectGetMinY(_fb[i].frame) >= CGRectGetMaxY(_layout.game) - 1 && CGRectGetMidX(_fb[i].frame) < CGRectGetMidX(B)) right = MAX(right, CGRectGetMaxX(_fb[i].frame));
++            if (CGRectGetMinX(_fb[FB_PAUSE].frame) + 2 * pad + 4 * kw + 3 * gap <= right) cols = 4;
++        }
++        int rows = (n + cols - 1) / cols;
++        CGFloat pw = 2 * pad + cols * kw + (cols - 1) * gap, ph = 2 * pad + rows * hk + (rows - 1) * gap;
++        CGFloat x = inBand ? CGRectGetMinX(_fb[FB_PAUSE].frame) : CGRectGetMinX(mf), y = CGRectGetMinY(mf) - 8 - ph;
++        if (y < CGRectGetMinY(B) + MAX(in.top, 8)) { x = CGRectGetMaxX(mf) + 8; y = CGRectGetMinY(mf); }   // no room above: beside it
++        x = MAX(CGRectGetMinX(B) + 8, MIN(x, CGRectGetMaxX(B) - 8 - pw)); y = MAX(CGRectGetMinY(B) + 8, MIN(y, CGRectGetMaxY(B) - MAX(in.bottom, 8) - ph));
++        [UIView performWithoutAnimation:^{
++            self->_fxPanel.frame = CGRectMake(x, y, pw, ph); self->_fxPanel.layer.cornerRadius = round(MIN(hk / 2 + pad, 18));
++            self->_fxPanel.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self->_fxPanel.bounds cornerRadius:self->_fxPanel.layer.cornerRadius].CGPath;
++            for (int i = 0; i < n; i++) {
++                DmFfxPlate *p = self->_fxKeys[i]; int r = i / cols, c = i % cols, inRow = MIN(cols, n - r * cols);
++                CGFloat rowW = inRow * kw + (inRow - 1) * gap, x0 = (pw - rowW) / 2;   // a shorter last row is centred
++                p.bounds = CGRectMake(0, 0, kw, hk); p.center = CGPointMake(round(x0 + c * (kw + gap) + kw / 2), pad + r * (hk + gap) + hk / 2);
++                [p layoutIfNeeded];
++            }
++        }];
++    }
++    _fxPanel.hidden = !open;
++    _fxPanel.alpha = open ? 1 : 0;
++}
++- (int)fxKeyAt:(CGPoint)p {   // the drawer key under a finger (its target at least 44 x 44, the nearest wins), -1 none
++    if (_fxPanel.hidden || !_fxKeys.count) return -1;
++    int best = -1; CGFloat bd = CGFLOAT_MAX;
++    for (int i = 0; i < (int)_fxKeys.count; i++) {
++        CGRect f = [_fxKeys[i] convertRect:_fxKeys[i].bounds toView:self]; CGFloat w = MAX(f.size.width, 44), h = MAX(f.size.height, 44);
++        CGRect t = CGRectMake(CGRectGetMidX(f) - w / 2, CGRectGetMidY(f) - h / 2, w, h);
++        if (!CGRectContainsPoint(t, p)) continue;
++        CGFloat d = dist(p, CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f))); if (d < bd) { bd = d; best = i; }
++    }
++    return best;
++}
++- (BOOL)fxKeyStillOn:(UITouch *)t index:(int)i {
++    if (i >= (int)_fxKeys.count) return NO;
++    CGRect f = [_fxKeys[i] convertRect:_fxKeys[i].bounds toView:self];
++    return CGRectContainsPoint(CGRectInset(f, -MAX(12, (44 - f.size.width) / 2 + 6), -MAX(12, (44 - f.size.height) / 2 + 6)), [t locationInView:self]);
++}
++
++// ---- Touches ----
++- (BOOL)fxOkAt:(CGPoint)p { return !_fxOkHidden && _fxOk.alpha > 0 && dist(p, _fxOk.center) <= MAX(_fxOk.bounds.size.width / 2 + 6, 22); }
++- (BOOL)fxOkStillOn:(UITouch *)t { return dist([t locationInView:self], _fxOk.center) <= _fxOk.bounds.size.width / 2 + 24; }
++- (BOOL)fxPadAt:(CGPoint)p {
++    if (!self.fxPadShown) return NO;
++    CGFloat h = MAX((3 * _fxArm[0].bounds.size.width + 2 * round(2 * self.fxU)) / 2 + 8, 22);
++    return fabs(p.x - _fxPadC.x) <= h && fabs(p.y - _fxPadC.y) <= h;
++}
++- (uint32_t)fxDirAt:(CGPoint)p {   // 8 directions, 45° each; diagonals press two arms; the centre, none
++    CGFloat dx = p.x - _fxPadC.x, dy = p.y - _fxPadC.y;
++    if (hypot(dx, dy) < _fxArm[0].bounds.size.width * 0.3) return 0;
++    double a = atan2(-dy, dx) * 180 / M_PI; uint32_t m = 0;
++    if (a > -67.5 && a < 67.5) m |= DM_BTN_RIGHT;
++    if (a > 22.5 && a < 157.5) m |= DM_BTN_UP;
++    if (a > 112.5 || a < -112.5) m |= DM_BTN_LEFT;
++    if (a < -22.5 && a > -157.5) m |= DM_BTN_DOWN;
++    return m;
++}
++- (void)fxBegin:(UITouch *)t at:(CGPoint)p {
++    if (!_fxGearT && [self menuDistance:p] <= 1) {   // the gear: a tap opens the menu, a long press (0.45 s) shows or hides the gamepad
++        _fxGearT = t; _fxGearT0 = t.timestamp; _fxGearDone = NO;
++        [_owner setObject:@(C_FX | (uint64_t)FX_GEAR << 8) forKey:t];
++        __weak typeof(self) weak = self;
++        _fxGearTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO block:^(NSTimer *tm) { (void)tm; [weak fxGearLong:t]; }];
++        return;
++    }
++    if (_fxHidden) return;   // hidden: nothing but the gear
++    int i = [self fxKeyAt:p];
++    if (i >= 0) {
++        [_owner setObject:@(C_FX | (uint64_t)(FX_KEY + i) << 8) forKey:t];
++        [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
++        if (i == _fxWalkIdx) { _fxWalk = !_fxWalk; LOG("front end: FINAL FANTASY X Marcher %s", _fxWalk ? "on (B held)" : "off"); }
++        return;
++    }
++    if (_odMode) { int k = [self odAt:p]; if (k >= 0) { [self odDown:t index:k at:p]; return; } }
++    int k = [self ffxAt:p]; if (k >= 0) { [self ffxDown:t button:k]; return; }
++    if ([self fxOkAt:p]) { [_owner setObject:@(C_FX | (uint64_t)FX_OK << 8) forKey:t]; return; }
++    if ([self fxPadAt:p]) { [_owner setObject:@(C_FX | (uint64_t)FX_DPAD << 8) forKey:t]; [_fxDir setObject:@([self fxDirAt:p]) forKey:t]; return; }
++    if (_ffxCtx == 1 && !_fxStickT && p.x < CGRectGetMinX(self.bounds) + 0.45 * self.bounds.size.width) { [self fxStickGrab:t at:p]; return; }
++    // on nothing: dropped (the picture takes no touch while the full gamepad is on)
++}
++- (void)fxMove:(UITouch *)t kind:(int)k at:(CGPoint)p {
++    if (k == FX_STICK && t == _fxStickT) [self fxStickTo:p];
++    else if (k == FX_DPAD) [_fxDir setObject:@([self fxDirAt:p]) forKey:t];
++}
++- (void)fxEnd:(UITouch *)t kind:(int)k ended:(BOOL)ended {
++    if (k == FX_STICK && t == _fxStickT) {
++        _fxStickT = nil; dm_ffx_stick(0, 0);
++        [self fxStickFade];
++    } else if (k == FX_GEAR && t == _fxGearT) {
++        [_fxGearTimer invalidate]; _fxGearTimer = nil; _fxGearT = nil;
++        if (_fxGearDone) return;
++        if (t.timestamp - _fxGearT0 >= 0.45) { [self fxGearLong:nil]; return; }   // the timer did not run (a test's touches)
++        if (ended && [self menuDistance:[t locationInView:self]] <= 1.6) {
++            LOG("front end: FINAL FANTASY X gear tapped: the in-game menu");
++            [self reset];
++            [_menu performPrimaryAction];
++        }
++    }
++}
++- (void)fxGearLong:(UITouch *)t {
++    if (t && (t != _fxGearT || _fxGearDone)) return;
++    _fxGearDone = YES;
++    BOOL hide = fxPref(2) != 1;
++    [NSUserDefaults.standardUserDefaults setInteger:hide forKey:k_fx_pref[2]];
++    UIImpactFeedbackGenerator *f = _touchFeedback ? [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid] : nil;
++    [f impactOccurredWithIntensity:0.9];
++    LOG("front end: FINAL FANTASY X gear held: the gamepad %s", hide ? "hidden" : "shown");
++    UITouch *keep = _fxGearT;
++    [self fxSettingsChanged];
++    if (keep) { _fxGearT = keep; _fxGearDone = YES; [_owner setObject:@(C_FX | (uint64_t)FX_GEAR << 8) forKey:keep]; }   // the finger still down: its lift does nothing
++}
++// The floating stick: its origin where the thumb landed; the knob follows the finger, clamped to the ring; 8 % of the radius dead, full tilt at 80 %
++- (void)fxStickGrab:(UITouch *)t at:(CGPoint)p {
++    _fxStickT = t; _fxStickO = p; _fxUses++;
++    [_owner setObject:@(C_FX | (uint64_t)FX_STICK << 8) forKey:t];
++    [_touchFeedback impactOccurredWithIntensity:0.5]; [_touchFeedback prepare];
++    [_fxRing.layer removeAllAnimations]; [_fxKnob.layer removeAllAnimations];
++    [UIView performWithoutAnimation:^{
++        self->_fxRing.center = p; self->_fxKnob.center = p; self->_fxRing.alpha = 1; self->_fxKnob.alpha = 1; self->_fxKnob.pressed = YES; self->_fxHint.alpha = 0;
++    }];
++    dm_ffx_stick(0, 0);
++}
++- (void)fxStickTo:(CGPoint)p {
++    CGFloat dx = p.x - _fxStickO.x, dy = p.y - _fxStickO.y, d = hypot(dx, dy), R = _fxR;
++    CGFloat kx = d > R ? dx * R / d : dx, ky = d > R ? dy * R / d : dy;
++    [UIView performWithoutAnimation:^{ self->_fxKnob.center = CGPointMake(self->_fxStickO.x + kx, self->_fxStickO.y + ky); }];
++    CGFloat dz = 0.08 * R, full = 0.8 * R, m = d <= dz ? 0 : fmin((d - dz) / (full - dz), 1);
++    float x = d > 0 ? (float)(dx / d * m) : 0, y = d > 0 ? (float)(-dy / d * m) : 0;
++    dm_ffx_stick(x, y);
++}
++- (void)fxStickFade {   // gone 0.15 s after the lift; the hint comes back until the stick was used three times
++    _fxKnob.pressed = NO;
++    BOOL hint = _ffxOn && !_fxHidden && _ffxCtx == 1 && _fxUses < 3;
++    if (_fxUses >= 3) LOG("front end: FINAL FANTASY X stick used %d times: its hint is gone for the session", _fxUses);
++    [UIView animateWithDuration:0.12 delay:0.15 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
++        self->_fxRing.alpha = 0; self->_fxKnob.alpha = 0; self->_fxHint.alpha = hint ? self.fxHintAlpha : 0;
++    } completion:nil];
++}
++// What every finger holds, as keys: the plates (while the finger stays on), the D-pad, Valider, the drawer's keys, and Marcher's B; dm_ffx_key for each change
++- (void)fxSync {
++    if (!_fxDeck) return;
++    uint32_t bits = 0, dpad = 0, keysOn = 0; unsigned platesOn = 0; BOOL more = NO;
++    for (UITouch *t in _owner) {
++        uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff), k = (int)(v >> 8);
++        if (c == C_FFX && k < FB_N && ((_ffxShown >> k) & 1) && [self ffxStillOn:t button:k]) { platesOn |= 1u << k; bits |= k_fb[k].key; if (k == FB_MORE) more = YES; }
++        else if (c == C_FX && k == FX_DPAD) dpad |= [_fxDir objectForKey:t].unsignedIntValue;
++        else if (c == C_FX && k == FX_OK && !_fxOkHidden && [self fxOkStillOn:t]) bits |= DM_BTN_A;
++        else if (c == C_FX && k >= FX_KEY && k - FX_KEY < _fxKeyN && [self fxKeyStillOn:t index:k - FX_KEY]) { keysOn |= 1u << (k - FX_KEY); if (k - FX_KEY != _fxWalkIdx) bits |= _fxKeyBits[k - FX_KEY]; }
++    }
++    bits |= dpad;
++    if (_fxWalk) bits |= DM_BTN_B;
++    if (!_ffxOn) bits = 0;
++    uint32_t up = _fxSent & ~bits, down = bits & ~_fxSent;
++    for (int i = 0; i < 16; i++) if ((up >> i) & 1) dm_ffx_key(1u << i, 0);
++    for (int i = 0; i < 16; i++) if ((down >> i) & 1) dm_ffx_key(1u << i, 1);
++    if (down && dpad & down) { [_touchFeedback impactOccurredWithIntensity:0.5]; [_touchFeedback prepare]; }   // a new arrow under a sliding finger
++    _fxSent = bits;
++    for (int i = 0; i < FB_N; i++) _fb[i].pressed = (platesOn >> i) & 1;
++    (void)more;
++    static const uint32_t armBit[4] = {DM_BTN_UP, DM_BTN_RIGHT, DM_BTN_DOWN, DM_BTN_LEFT};
++    for (int i = 0; i < 4; i++) _fxArm[i].pressed = (dpad & armBit[i]) != 0;
++    BOOL okp = [self fxOkHeld];
++    if (okp != (_fxOk.transform.a < 1)) {
++        [self fxPaintOk];
++        [UIView animateWithDuration:okp ? 0.05 : 0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
++                         animations:^{ self->_fxOk.transform = okp ? CGAffineTransformMakeScale(0.95, 0.95) : CGAffineTransformIdentity; } completion:nil];
++    }
++    for (int i = 0; i < (int)_fxKeys.count; i++) { _fxKeys[i].pressed = (keysOn >> i) & 1; _fxKeys[i].lit = i == _fxWalkIdx && _fxWalk; }
++    DmFfxPlate *m = _fb[FB_MORE];   // "•••" shows a walker while Marcher is on (the drawer may be shut)
++    [m setTitle:@"" symbol:_fxWalk ? @"figure.walk" : @"ellipsis"]; m.accessibilityLabel = k_fb[FB_MORE].label; m.lit = _fxWalk || _fxDrawer;
++}
++
++// ---- FINAL FANTASY X's overdrive inputs ----
++// While the game waits for an overdrive input (dm_ffx_od, polled every 0.1 s in battle) a control of its own shows over the picture, faded in as the plates are; the plates stay.
++//   Tidus's gauge, Wakka's reels: one yellow round A button for the right thumb (the game's Ⓐ prompt), pressed the instant the finger lands, released when it lifts.
++//   Auron's sequence: a row of the keys the sequence uses, in the host's fixed order (the player reads the order on the game's screen), each held while a finger is on it.
++//   Lulu's stick: a stick for the right thumb, grabbed anywhere on its base (or within 30 points); full tilt from 35 % of its radius, as the game reads only the direction.
++// They keep clear of the battle's party panel (lower right), of the gauge the game draws mid-height, and of the plates. Touches on them never reach the game's touch path
++static NSString *odKeyName(uint32_t b) {
++    switch (b) { case 1u << 12: return @"gauche"; case 1u << 13: return @"haut"; case 1u << 15: return @"bas"; case 1u << 14: return @"droite";
++                 case 1u << 3: return @"Y"; case 1u << 2: return @"X"; case 1u << 1: return @"B"; case 1u << 0: return @"A"; case 1u << 6: return @"L"; case 1u << 7: return @"R"; }
++    return @"?";
++}
++- (BOOL)odBig { return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad; }
++- (void)odPoll {
++    if (!_odViews) return;
++    int m = _ffxOn && _ffxCtx == 3 ? dm_ffx_od() : 0;
++    if (m < 0 || m > OD_REELS) m = 0;
++    uint32_t bits[OD_KEYS_MAX] = {0}; int n = 0;
++    if (m == OD_KEYS) { n = dm_ffx_od_keys(bits, OD_KEYS_MAX); n = n < 0 ? 0 : n > OD_KEYS_MAX ? OD_KEYS_MAX : n; if (!n) m = 0; }
++    if (m == _odMode && (m != OD_KEYS || (n == _odN && !memcmp(bits, _odBits, sizeof bits)))) return;
++    LOG("front end: FINAL FANTASY X overdrive input %d%s", m, m == OD_KEYS ? [NSString stringWithFormat:@" (%d keys)", n].UTF8String : "");
++    [self odReleaseAll];
++    NSArray<UIView *> *old = [_odViews copy];
++    [_odViews removeAllObjects]; [_odKeys removeAllObjects]; _odA = nil; _odBase = _odKnob = nil; _odHint = nil;
++    [UIView animateWithDuration:0.18 animations:^{ for (UIView *v in old) v.alpha = 0; } completion:^(BOOL f) { (void)f; for (UIView *v in old) [v removeFromSuperview]; }];
++    _odMode = m; memcpy(_odBits, bits, sizeof bits); _odN = n;
++    if (!m) { [self fxOdCheck]; return; }
++    BOOL big = self.odBig;
++    if (m == OD_GAUGE || m == OD_REELS) {
++        _odA = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:1 green:204 / 255.0 blue:64 / 255.0 alpha:0.55] pressedAlpha:0.85 border:[UIColor colorWithRed:1 green:236 / 255.0 blue:170 / 255.0 alpha:0.8] width:1.5];
++        _odA.bit = 1u << 0; _odA.accessibilityLabel = @"Overdrive A";
++        UILabel *l = odLabel(@"A", odFont(big ? 32 : 28, UIFontWeightBold), 1); l.tag = 1; [_odA addSubview:l];
++        l.layer.shadowColor = UIColor.blackColor.CGColor; l.layer.shadowOpacity = 0.25; l.layer.shadowRadius = 1.5; l.layer.shadowOffset = CGSizeMake(0, 1);
++        [_odViews addObject:_odA];
++    } else if (m == OD_KEYS) {
++        for (int i = 0; i < n; i++) {
++            DmOdPad *k = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:20 / 255.0 green:22 / 255.0 blue:40 / 255.0 alpha:0.62] pressedAlpha:0.85 border:[UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.5] width:1];
++            k.bit = bits[i]; k.accessibilityLabel = [@"Touche " stringByAppendingString:odKeyName(bits[i])];
++            [_odKeys addObject:k]; [_odViews addObject:k];
++        }
++    } else {
++        _odBase = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:20 / 255.0 green:22 / 255.0 blue:40 / 255.0 alpha:0.45] pressedAlpha:0.45 border:[UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.5] width:1.5];
++        _odKnob = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:210 / 255.0 green:220 / 255.0 blue:1 alpha:0.75] pressedAlpha:0.9 border:[UIColor colorWithWhite:1 alpha:0.6] width:1];
++        _odBase.accessibilityLabel = @"Joystick"; _odKnob.layer.shadowOpacity = 0.3;
++        _odHint = odLabel(@"Tourner", odFont(12, UIFontWeightSemibold), 0.8);
++        _odHint.layer.shadowColor = UIColor.blackColor.CGColor; _odHint.layer.shadowOpacity = 0.6; _odHint.layer.shadowRadius = 2; _odHint.layer.shadowOffset = CGSizeZero;
++        [_odViews addObjectsFromArray:@[_odBase, _odKnob, _odHint]];
++    }
++    for (UIView *v in _odViews) { v.alpha = 0; [_fxDeck insertSubview:v belowSubview:_fxPanel]; }
++    [self odLayout];
++    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{ for (UIView *v in self->_odViews) v.alpha = 1; } completion:nil];
++}
++// A key's glyph, as the game's prompts draw it: an arrow for a direction; for a letter a dark disc with a thin light ring (A B X Y) or a pill (L R)
++- (void)odGlyph:(DmOdPad *)k size:(CGFloat)sz {
++    for (UIView *v in [k.subviews copy]) [v removeFromSuperview];
++    uint32_t b = k.bit; CGPoint c = CGPointMake(sz / 2, sz / 2);
++    NSString *arrow = b == 1u << 12 ? @"arrow.left" : b == 1u << 13 ? @"arrow.up" : b == 1u << 15 ? @"arrow.down" : b == 1u << 14 ? @"arrow.right" : nil;
++    if (arrow) {
++        UIImageView *iv = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:arrow withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:round(sz * 22 / 56) weight:UIImageSymbolWeightBold]]
++                                                              imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.95] renderingMode:UIImageRenderingModeAlwaysOriginal]];
++        iv.center = c; [k addSubview:iv]; return;
++    }
++    BOOL pill = b == 1u << 6 || b == 1u << 7;
++    CGFloat h = round(sz * (pill ? 0.40 : 0.56)), w = pill ? round(sz * 0.66) : h;
++    UIView *disc = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, h)]; disc.center = c; disc.userInteractionEnabled = NO;
++    disc.backgroundColor = [UIColor colorWithRed:8 / 255.0 green:8 / 255.0 blue:16 / 255.0 alpha:0.92]; disc.layer.cornerRadius = h / 2;
++    disc.layer.borderWidth = 1; disc.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.75].CGColor;
++    UILabel *l = odLabel(odKeyName(b), odFont(round(sz * (pill ? 0.27 : 0.32)), UIFontWeightBold), 1);
++    l.center = CGPointMake(w / 2, h / 2 + 0.5);   // optical centre: the caps sit a little high in their line box
++    [disc addSubview:l]; [k addSubview:disc];
++}
++// Where a control of footprint fp (relative to its centre) may go: inside the picture and the safe area, off the party panel, the plates and (gauge) the mid-height gauge; the nearest spot to want
++- (CGPoint)odPlace:(CGPoint)want footprint:(CGRect)fp gauge:(BOOL)gauge {
++    CGRect B = self.bounds, g = CGRectIntersection(_layout.game, B), safe = UIEdgeInsetsInsetRect(B, self.safeAreaInsets);
++    CGRect room = CGRectIntersection(CGRectInset(g, 8, 8), CGRectInset(safe, 4, 4));
++    CGFloat W = _layout.game.size.width, H = _layout.game.size.height, X = _layout.game.origin.x, Y = _layout.game.origin.y;
++    CGRect avoid[2 + FB_N + 1]; int na = 0;
++    avoid[na++] = CGRectMake(X + 0.62 * W, Y + 0.76 * H, 0.38 * W, 0.24 * H);   // the party panel
++    if (gauge) avoid[na++] = CGRectMake(X + 0.25 * W, Y + 0.40 * H, 0.50 * W, 0.20 * H);   // the gauge Tidus's and Wakka's inputs draw mid-height
++    for (int i = 0; i < FB_N; i++) if ((_ffxShown >> i) & 1) avoid[na++] = _fb[i].frame;
++    avoid[na++] = _menu.frame;
++    CGPoint best = want; CGFloat bestD = CGFLOAT_MAX;
++    for (int dy = -240; dy <= 240; dy += 4) for (int dx = -240; dx <= 240; dx += 4) {
++        CGFloat d = dx * dx + dy * dy; if (d >= bestD) continue;
++        CGPoint c = CGPointMake(want.x + dx, want.y + dy);
++        CGRect r = CGRectOffset(fp, c.x, c.y);
++        if (!CGRectContainsRect(room, r)) continue;
++        BOOL hit = NO; for (int i = 0; i < na && !hit; i++) hit = CGRectIntersectsRect(CGRectInset(r, -8, -8), avoid[i]);
++        if (hit) continue;
++        best = c; bestD = d;
++    }
++    return best;
++}
++- (void)odLayout {
++    if (!_odMode || CGRectIsEmpty(_layout.game)) return;
++    BOOL big = self.odBig; CGRect g = _layout.game, B = self.bounds;
++    UIEdgeInsets in = self.safeAreaInsets; CGRect safe = UIEdgeInsetsInsetRect(B, in), pic = CGRectIntersection(g, B);
++    [UIView performWithoutAnimation:^{
++        if (self->_odA) {
++            CGFloat d = big ? 88 : 76, r = d / 2;
++            CGPoint c = [self odPlace:CGPointMake(g.origin.x + 0.80 * g.size.width, g.origin.y + 0.66 * g.size.height) footprint:CGRectMake(-r, -r, d, d) gauge:YES];
++            self->_odA.bounds = CGRectMake(0, 0, d, d); self->_odA.center = c; self->_odA.layer.cornerRadius = r;
++            [self->_odA viewWithTag:1].center = CGPointMake(r, r - 0.5);
++        }
++        if (self->_odBase) {
++            CGFloat R = (big ? 150 : 132) / 2, k = 28, hint = 6 + self->_odHint.bounds.size.height;
++            CGPoint c = [self odPlace:CGPointMake(g.origin.x + 0.78 * g.size.width, g.origin.y + 0.62 * g.size.height) footprint:CGRectMake(-R, -R, 2 * R, 2 * R + hint) gauge:NO];
++            self->_odCentre = c; self->_odR = R;
++            self->_odBase.bounds = CGRectMake(0, 0, 2 * R, 2 * R); self->_odBase.center = c; self->_odBase.layer.cornerRadius = R;
++            self->_odKnob.bounds = CGRectMake(0, 0, 2 * k, 2 * k); self->_odKnob.center = c; self->_odKnob.layer.cornerRadius = k;
++            self->_odHint.center = CGPointMake(c.x, c.y + R + 6 + self->_odHint.bounds.size.height / 2);
++        }
++        int n = (int)self->_odKeys.count;
++        if (n) {
++            CGFloat s0 = big ? 64 : 56, gap = 10;
++            CGFloat bandTop = CGRectGetMaxY(g), band = CGRectGetMaxY(safe) - bandTop;   // a bottom band inside the safe area
++            CGFloat avail = pic.size.width - 20;
++            CGFloat s = MIN(s0, floor((avail - (n - 1) * gap) / n));
++            if (s < 44) { avail = CGRectGetWidth(safe) - 32; s = MIN(s0, floor((avail - (n - 1) * gap) / n)); }   // a narrow picture: the full width
++            if (s < 44) { gap = 6; s = MAX(44, floor((avail - (n - 1) * gap) / n)); }
++            CGFloat cy;
++            BOOL inBand = band >= 56;
++            if (inBand) {
++                CGFloat sb = MIN(s, band - 8), w = n * sb + (n - 1) * gap, x0 = CGRectGetMidX(pic) - w / 2;
++                CGRect row = CGRectMake(x0, bandTop + band / 2 - sb / 2, w, sb);
++                for (int i = 0; i < FB_N; i++) if (((self->_ffxShown >> i) & 1) && CGRectIntersectsRect(CGRectInset(row, -8, 0), self->_fb[i].frame)) inBand = NO;
++                if (inBand) { s = sb; cy = bandTop + band / 2; }
++            }
++            if (!inBand) cy = MIN(CGRectGetMaxY(pic) - 10, CGRectGetMaxY(safe) - 6) - s / 2;
++            CGFloat w = n * s + (n - 1) * gap, x = round(CGRectGetMidX(pic) - w / 2);
++            x = MAX(x, CGRectGetMinX(safe) + 16); x = MIN(x, CGRectGetMaxX(safe) - 16 - w);
++            for (int i = 0; i < n; i++) {
++                DmOdPad *k = self->_odKeys[i];
++                k.bounds = CGRectMake(0, 0, s, s); k.center = CGPointMake(x + i * (s + gap) + s / 2, round(cy)); k.layer.cornerRadius = round(s * 0.24);
++                [self odGlyph:k size:s];
++            }
++        }
++    }];
++    [self fxOdCheck];   // Valider gives way
++}
++- (CGRect)odTarget:(UIView *)v { CGRect f = v.frame; CGFloat w = MAX(f.size.width, 44), h = MAX(f.size.height, 44); return CGRectMake(CGRectGetMidX(f) - w / 2, CGRectGetMidY(f) - h / 2, w, h); }
++- (int)odAt:(CGPoint)p {   // the control under a finger: 0 the A button, 1 … the keys, OD_IDX_STICK the stick; -1 none
++    if (_odA) { CGFloat r = _odA.bounds.size.width / 2 + 6; if (dist(p, _odA.center) <= r) return 0; }
++    for (int i = 0; i < (int)_odKeys.count; i++) if (CGRectContainsPoint(CGRectInset([self odTarget:_odKeys[i]], -3, -3), p)) return i + 1;
++    if (_odBase && dist(p, _odCentre) <= _odR + 30) {
++        for (UITouch *t in _owner) if ([_owner objectForKey:t].unsignedLongLongValue == (C_OD | (uint64_t)OD_IDX_STICK << 8)) return -1;   // one finger on the stick
++        return OD_IDX_STICK;
++    }
++    return -1;
++}
++- (void)odDown:(UITouch *)t index:(int)k at:(CGPoint)p {
++    [_owner setObject:@(C_OD | (uint64_t)k << 8) forKey:t];
++    [_touchFeedback impactOccurredWithIntensity:0.7]; [_touchFeedback prepare];
++    if (k == OD_IDX_STICK) { _odKnob.pressed = YES; [self odStickTo:p]; return; }
++    DmOdPad *v = k == 0 ? _odA : _odKeys[k - 1];
++    if (!v.pressed) dm_ffx_od_key(v.bit, 1);   // a second finger on a held key holds it on
++    v.pressed = YES;
++}
++- (BOOL)odHeld:(int)k except:(UITouch *)t { for (UITouch *o in _owner) if (o != t && [_owner objectForKey:o].unsignedLongLongValue == (C_OD | (uint64_t)k << 8)) return YES; return NO; }
++- (void)odUp:(UITouch *)t index:(int)k {
++    if (k == OD_IDX_STICK) { [self odStickRelease]; return; }
++    DmOdPad *v = k == 0 ? _odA : (k - 1 < (int)_odKeys.count ? _odKeys[k - 1] : nil);
++    if (!v || [self odHeld:k except:t]) return;
++    dm_ffx_od_key(v.bit, 0); v.pressed = NO;
++}
++- (void)odStickTo:(CGPoint)p {
++    if (!_odBase) return;
++    CGFloat dx = p.x - _odCentre.x, dy = p.y - _odCentre.y, d = hypot(dx, dy), R = _odR, travel = R - 14;
++    CGFloat kx = d > travel ? dx * travel / d : dx, ky = d > travel ? dy * travel / d : dy;
++    [UIView performWithoutAnimation:^{ self->_odKnob.center = CGPointMake(self->_odCentre.x + kx, self->_odCentre.y + ky); }];
++    float x, y;
++    if (d > 0.35 * R) { x = (float)(dx / d); y = (float)(-dy / d); }   // full tilt: the game reads only the direction
++    else { x = (float)(dx / R); y = (float)(-dy / R); }
++    dm_ffx_od_stick(x, y);
++}
++- (void)odStickRelease {
++    dm_ffx_od_stick(0, 0);
++    _odKnob.pressed = NO;
++    [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
++                     animations:^{ self->_odKnob.center = self->_odCentre; } completion:nil];
++}
++- (void)odReleaseAll {   // whatever a finger holds on these controls is let go, and its touch then belongs to nothing
++    NSMutableArray<UITouch *> *held = [NSMutableArray array];
++    for (UITouch *t in _owner) if (([_owner objectForKey:t].unsignedLongLongValue & 0xff) == C_OD) [held addObject:t];
++    BOOL stick = NO; uint32_t keys = 0;
++    for (UITouch *t in held) { int k = (int)([_owner objectForKey:t].unsignedLongLongValue >> 8);
++        if (k == OD_IDX_STICK) stick = YES; else { DmOdPad *v = k == 0 ? _odA : (k - 1 < (int)_odKeys.count ? _odKeys[k - 1] : nil); if (v) keys |= v.bit; }
++        [_owner removeObjectForKey:t]; }
++    for (int i = 0; i < 32; i++) if ((keys >> i) & 1) dm_ffx_od_key(1u << i, 0);
++    if (stick) [self odStickRelease];
++    _odA.pressed = NO; for (DmOdPad *k in _odKeys) k.pressed = NO;
++}
+ 
+ // ---- Shapes ----
+ static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
+@@ -533,16 +1643,26 @@ - (void)layoutSubviews {
+     }
+     static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
+     for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * u, K_ARM_IN * u, arms[i].angle, 6 * u));
+-    CGFloat mr = K_MENU_R * u; CGPoint mc = self.menuCenter;
++    [CATransaction commit];
++    if (_fb[0]) [self ffxLayout:NO];   // FINAL FANTASY X's buttons and where the gear goes
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    BOOL fs = [self ffxStyled];
++    CGFloat mr = fs ? _fb[0].plateH / 2 : K_MENU_R * u; CGPoint mc = self.menuCenter;
+     _menu.frame = CGRectMake(mc.x - mr, mc.y - mr, 2 * mr, 2 * mr); _menu.layer.cornerRadius = mr;
+     _menu.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_menu.bounds].CGPath;
+-    [_menu setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13 * u weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
++    _menuFill.frame = _menu.bounds; _menuFill.cornerRadius = mr;
++    UIImage *gear = [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:fs ? (_fb[0].big ? 16 : 14) : 13 * u weight:UIImageSymbolWeightSemibold]];
++    if (fs) gear = [gear imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.92] renderingMode:UIImageRenderingModeAlwaysOriginal];   // as bright as the plates' icons
++    [_menu setImage:gear forState:UIControlStateNormal];
++    if (_moon) _moon.center = CGPointMake(mc.x - mr - 6 - _moon.bounds.size.width / 2, mc.y);   // 6 points beside the gear plate, centred on it, on its inner side (the gear always keeps to the right edge)
+     setPath(_ring, circlePath(self.stickHome, [self stickR:0]));
+     CGFloat k = K_KNOB_R * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
+     setPath(_knob, circlePath(CGPointMake(k, k), k));
+     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
+     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
+     [CATransaction commit];
++    if (_fb[0]) [self fxLayout];   // FINAL FANTASY X's full gamepad, clear of the plates and the gear just placed
++    if (_odMode) [self odLayout];   // its overdrive control, clear of the plates and the gear just placed
+     [self refresh];
+ }
+ - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; [self setNeedsLayout]; }
+@@ -709,7 +1829,8 @@ - (void)padsChanged:(NSNotification *)note {
+         if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)");
+     }
+     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
+-    dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_controls.hidden = any; [self reset]; });   // the touch gamepad hides while any controller is in use
++    if (getenv("DM_KEEP_TOUCH_PAD")) any = NO;   // the layout harness in the Simulator, where the Mac's controller counts as connected
++    dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_controls.hidden = any; [self reset]; [self ffxUpdate:YES]; });   // the touch gamepad hides while any controller is in use
+ }
+ @end
+ 
+@@ -816,7 +1937,7 @@ int front_ctrl_support(int min, int max) {
+ void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
+ void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+ int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
+-bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
++bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && (dm_opmode() == 0 || ffxZones())); }
+ void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
+ void dm_gamepad_active(void) { dispatch_async(dispatch_get_main_queue(), ^{ for (GCController *c in GCController.controllers) dm_motion_rearm(c); }); }   // On become active: motion_apple.h
+ void dm_gamepad_reset(void) {   // On resign active: release everything (a key held while switching away and released in background gets no "release")

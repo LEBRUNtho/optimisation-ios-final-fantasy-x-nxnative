@@ -1,0 +1,42 @@
+# Deux petits correctifs de l'hôte, généraux.
+# dm/host/hle_time.c : ToCalendarTime plantait (strlcpy sur un nom de fuseau non rempli) quand la date reçue sort du calendrier,
+#   par exemple la date d'une sauvegarde venue d'une autre plateforme. La date est alors convertie comme 0, avec une ligne [RED].
+# dm/host/hle_fs.c : le journal DM_FSLOG nomme les entrées d'une image RomFS « img:<n> » au lieu de « ? » (a servi à dresser la
+#   liste des fichiers que lit FINAL FANTASY X).
+# Dépendances : aucune (le bloc de hle_fs.c est loin de celui du patch 05).
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 0187d00..92a8e57 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -1135,8 +1135,11 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
+         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
+         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
+-        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, !IMG_H(h) && (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf, (unsigned long long)fh);
+-        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, !IMG_H(h) && (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf);
++        char imgname[32]; if (IMG_H(h)) snprintf(imgname, sizeof imgname, "img:%llu", (unsigned long long)(h & 0xffffffffull));   // an image entry: its index, named by the DM_FS open lines
++#define FSLOG_NAME (IMG_H(h) ? imgname : (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?")
++        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, FSLOG_NAME, (long long)off, got, buf, (unsigned long long)fh);
++        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, FSLOG_NAME, (long long)off, got, buf);
++#undef FSLOG_NAME
+         pthread_mutex_unlock(&g_fslog_lock); }
+     if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
+         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+diff --git a/dm/host/hle_time.c b/dm/host/hle_time.c
+index 7e75f14..e1ff726 100644
+--- a/dm/host/hle_time.c
++++ b/dm/host/hle_time.c
+@@ -132,7 +132,10 @@ HLE_FORCE("_ZN2nn4time44GetStandardNetworkSystemClockCurrentTimespecEP8timespec"
+ HLE_FORCE("_ZN2nn4time46GetAdjustableNetworkSystemClockCurrentTimespecEP8timespec", "real time from the adjustable network clock → host real time, as the user clock", int, h_time_AdjNetTimespec, int64_t *ts) { return h_time_timespec(ts); }
+ HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE",
+           "time zone rules of the time service; uses the host localtime_r instead", Result, h_time_ToCalendarTime, CalendarTime *ct, CalendarAdditionalInfo *ai, const int64_t *pt) {
+-    time_t t = *pt; struct tm tm; localtime_r(&t, &tm);
++    time_t t = *pt; struct tm tm;
++    if (!localtime_r(&t, &tm)) {   // a time no calendar holds (FINAL FANTASY X: the time stamp of a save brought over from another platform): the epoch, where tm was left unset and its zone name crashed strlcpy
++        static int bad; if (!bad++) LOG("[RED] ToCalendarTime: %lld is outside the calendar, converted as 0", (long long)t);
++        t = 0; memset(&tm, 0, sizeof tm); gmtime_r(&t, &tm); }
+     static int once; if (!once++) LOG("ToCalendarTime: first conversion %lld → %04d-%02d-%02d %02d:%02d (time zone %s, offset %ld s)", (long long)t, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_zone ? tm.tm_zone : "?", (long)tm.tm_gmtoff);
+     if (ct) *ct = (CalendarTime){(int16_t)(tm.tm_year + 1900), (int8_t)(tm.tm_mon + 1), (int8_t)tm.tm_mday, (int8_t)tm.tm_hour, (int8_t)tm.tm_min, (int8_t)tm.tm_sec, 0};
+     if (ai) { memset(ai, 0, sizeof *ai); ai->wday = tm.tm_wday; ai->yday = tm.tm_yday; strlcpy(ai->tzname, tm.tm_zone ? tm.tm_zone : "UTC", sizeof ai->tzname);

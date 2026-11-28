@@ -1,0 +1,45 @@
+# 10 - Pause du jeu : la manette a l'ecran ne laisse passer que +
+# S'applique apres 05. Tant que le jeu est dans sa boucle de pause (symbole exporte
+# IsInTkMenuPauseLoop), seules les pressions sur + sont transmises, pour qu'aucune touche
+# de l'ecran ne puisse ouvrir la page du jeu qui reaffecte les boutons.
+# Non filtres : une manette physique, et une touche deja tenue quand la pause commence.
+diff --git a/dm/host/hle_ffx_touch.c b/dm/host/hle_ffx_touch.c
+index af77fde..978a22b 100644
+--- a/dm/host/hle_ffx_touch.c
++++ b/dm/host/hle_ffx_touch.c
+@@ -63,7 +63,16 @@ static _Atomic float g_job_x, g_job_y;   // a Z_TAP job's place
+ static _Atomic(uint8_t *) g_job_win;
+ static pthread_mutex_t g_pub = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t g_hold, g_pulse, g_front_hold; static int32_t g_lx, g_ly, g_rx, g_ry;   // g_front_hold: keys the front end's own overdrive controls hold   // held by fingers (zones, the second finger), pressed by the worker, the stick
+-static void publish(void) { dm_script_state2((g_hold | g_pulse | g_front_hold) & 0xffffffffull, g_lx, g_ly, g_rx, g_ry); }
++// The game's PAUSE screen leads, with the key of "Menu", to its system configuration and from there to a page where any face or shoulder key at once re-assigns
++// the highlighted function: on one test device that page had swapped confirm and cancel, and the on-screen gamepad, which names its
++// keys by what they do, must never lead there. While the game is in its pause loop (IsInTkMenuPauseLoop, exported: 1 on the pause screen and on every
++// configuration page, 0 everywhere else) nothing this file presses reaches the game but + (resume): the configuration cannot be entered from the screen
++static int32_t *g_pause;
++static void publish(void) {
++    uint64_t b = (g_hold | g_pulse | g_front_hold) & 0xffffffffull;
++    if (g_pause && g_ffx && atomic_load(&g_ffx->loaded) && *g_pause) b &= B_PLUS;
++    dm_script_state2(b, g_lx, g_ly, g_rx, g_ry);
++}
+ static int32_t *g_enc;   // EnableBattle, once the module is loaded
+ static uint32_t *g_active;   // toActiveBit: the mask of the character who chooses a command, 0 while nobody does
+ static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+@@ -88,7 +97,8 @@ static int found(void) {
+         if (!m->nro || !atomic_load(&m->loaded)) continue;
+         uint8_t *w = module_sym(m, "toBtlWin"), *t = module_sym(m, "toTarget"), *d = module_sym(m, "delayToHideCh"), *b = module_sym(m, "btl");
+         if (w && t && d && b && module_sym(m, "_TOBtlGetMainPad")) {
+-            g_ffx = m; g_win = w; g_target = t; g_btl = b; g_chr = (uint8_t **)(d + 0x20); g_enc = (int32_t *)module_sym(m, "EnableBattle"); g_active = (uint32_t *)module_sym(m, "toActiveBit"); g_menu_flag = (int32_t *)module_sym(m, "toMenuActiveFlag"); od_find(m); screens_find(m);
++            g_ffx = m; g_win = w; g_target = t; g_btl = b; g_chr = (uint8_t **)(d + 0x20); g_enc = (int32_t *)module_sym(m, "EnableBattle"); g_active = (uint32_t *)module_sym(m, "toActiveBit"); g_menu_flag = (int32_t *)module_sym(m, "toMenuActiveFlag"); g_pause = (int32_t *)module_sym(m, "IsInTkMenuPauseLoop");
++            LOG("ffx touch: the pause screen %s", g_pause ? "takes nothing but + from the on-screen keys" : "[RED] is not known in this build: its configuration can be reached"); od_find(m); screens_find(m);
+             LOG("ffx touch: battle windows at %p, targets at %p (%s)", (void *)w, (void *)t, m->name); return 1; }
+     }
+     return 0;
+@@ -557,6 +567,7 @@ static void zone_fire(uint64_t zone) {
+ // turns this file's own zones off, as the front end then takes the touches on its buttons itself
+ static _Atomic int g_front_buttons;
+ void dm_ffx_front_buttons(int on) { atomic_store(&g_front_buttons, on); }
++int dm_ffx_paused(void) { return g_pause && g_ffx && atomic_load(&g_ffx->loaded) && *g_pause; }   // for the front end: only its pause key means anything then
+ int dm_ffx_context(void) {
+     if (!collection()) return -1;
+     if (!found()) return 0;

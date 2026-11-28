@@ -1,0 +1,194 @@
+# Option --romfs-exclude de scripts/build_ipa_from_nsp.py : un seul jeu d'une collection.
+# Un fichier de motifs (un chemin, ou NOM pour romfs_exclude_NOM.tsv dans le dossier du profil) liste les fichiers du RomFS à laisser
+# de côté, un motif fnmatch par ligne. La construction écrit RomFS.NOM.img à côté de l'image extraite (qui reste), et un dossier
+# patched_<version>-NOM dont la table des NRO (nro.tsv) n'a plus les modules dont le fichier a quitté l'image : l'app n'embarque
+# que le code des modules que l'image peut encore charger. Chaque motif doit toucher au moins un fichier. La construction s'arrête
+# s'il resterait moins de 8 Go libres sur le volume de l'image.
+# dm/tools/romfs_image.py : subset(), copie d'une image DMROMFS1 sans les fichiers choisis ni les dossiers que cela vide.
+# Sans l'option, rien ne change.
+# Dépendances : aucune.
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/tools/romfs_image.py b/dm/tools/romfs_image.py
+index 32dd622..253f4e6 100755
+--- a/dm/tools/romfs_image.py
++++ b/dm/tools/romfs_image.py
+@@ -145,6 +145,60 @@ def pack(src, dst, reuse=False):
+     return len(ents)
+ 
+ 
++def subset(src, dst, drop, progress=None):
++    """A copy of image src without the files whose guest path drop(path) is true for, nor the directories that leaves empty, written to dst + '.part' and renamed to dst at
++    the end (build_ipa_from_nsp.py --romfs-exclude: one game of a collection). Every other entry keeps its name, size and flags; the files' bytes are copied in index order.
++    progress(done, total) gets the bytes copied. Returns (files kept, bytes kept, [(guest path, size) of the files left out])"""
++    with open(src, 'rb') as f:
++        magic, ioff, isz, n = HEAD.unpack(f.read(HEAD.size))
++        if magic != MAGIC: raise ValueError(f'not a RomFS image: {src}')
++        f.seek(ioff); raw = f.read(isz)
++    pool = raw[n * ENT.size:]
++    e = [ENT.unpack_from(raw, k * ENT.size) for k in range(n)]
++    name = lambda k: pool[e[k][2]:e[k][2] + e[k][3]]
++    path, kids = {0: ''}, {}
++    for k in range(n):   # breadth-first: a directory comes before its children
++        a, b, _, _, t, _ = e[k]
++        if t == 0:
++            kids[k] = range(a, a + b)
++            for c in kids[k]: path[c] = (path[k] + '/' if path[k] else '') + name(c).decode()
++    keep, gone = [False] * n, []
++    for k in reversed(range(n)):
++        if e[k][4] == 0: keep[k] = k == 0 or not kids[k] or any(keep[c] for c in kids[k])   # a directory empty in src stays
++        elif drop(path[k]): gone.append((path[k], e[k][1]))
++        else: keep[k] = True
++    order, new = [0], {0: 0}
++    i = 0
++    while i < len(order):   # the kept entries, breadth-first again, each directory's kept children in their sorted order
++        k = order[i]; i += 1
++        if e[k][4] == 0:
++            for c in kids[k]:
++                if keep[c]: new[c] = len(order); order.append(c)
++    total = sum(e[k][1] for k in order if e[k][4]); done = 0
++    pool2, ents = bytearray(), []
++    part = os.fspath(dst) + '.part'
++    with open(src, 'rb') as f, open(part, 'wb') as out:
++        out.write(b'\0' * HEAD.size); off = HEAD.size
++        for k in order:
++            a, b, _, nl, t, fl = e[k]
++            if t == 0:
++                kept = [new[c] for c in kids[k] if keep[c]]
++                ents.append((kept[0] if kept else len(order), len(kept), len(pool2), nl, 0, fl))
++            else:
++                f.seek(a); left = b
++                while left:
++                    chunk = f.read(min(left, 8 << 20))
++                    if not chunk: raise ValueError(f'{src}: {path[k]} cut short')
++                    out.write(chunk); left -= len(chunk); done += len(chunk)
++                    if progress: progress(done, total)
++                ents.append((off, b, len(pool2), nl, 1, fl)); off += b
++            pool2 += name(k)
++        idx = b''.join(ENT.pack(*x) for x in ents) + bytes(pool2)
++        out.write(idx); out.seek(0); out.write(HEAD.pack(MAGIC, off, len(idx), len(ents)))
++    os.replace(part, dst)
++    return sum(1 for k in order if e[k][4]), total, sorted(gone)
++
++
+ def read_index(img):   # for tests and checks: {guest path: (is dir, offset, size)}
+     with open(img, 'rb') as f:
+         magic, ioff, isz, n = HEAD.unpack(f.read(HEAD.size))
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 408f704..138ccc8 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -33,7 +33,7 @@
+ # unless ALLOW_OTHER_METAL / --allow-other-metal. Issue #242 reported corruption with another compiler; the cause is still unconfirmed.
+ # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
+ # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
+-import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
++import ast, collections, contextlib, ctypes, errno, fnmatch, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
+ from pathlib import Path
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
+ import romfs as rfs
+@@ -1526,6 +1526,83 @@ def packed_romfs(repo, game, app):
+     return rfs.Path(dst)
+ 
+ 
++EXCLUDE_KEEP_FREE_GB = 8   # the free space --romfs-exclude leaves on the image's volume after writing it, or it stops before
++
++
++def exclude_patterns(repo, g, app, given):
++    """--romfs-exclude: the patterns file (a path, or a name in the game profile's folder: NAME or romfs_exclude_NAME.tsv) → (its path, its tag, [patterns]).
++    One fnmatch pattern per line on the guest path ('*' also matches '/'), # starts a comment, text after a tab is a note"""
++    names = [given, f'romfs_exclude_{given}.tsv']
++    dirs = [Path('.'), repo / 'dm/games' / f'{app:016X}', g.dir]
++    path = next((Path(os.path.expanduser(str(d / n))) for n in names for d in dirs if (d / n).is_file()), None)
++    if path is None: raise BuildError(f'--romfs-exclude: no file {given} (nor romfs_exclude_{given}.tsv in the game profile {repo / "dm/games" / f"{app:016X}"})')
++    pats = [l.split('\t')[0].strip() for l in path.read_text(encoding='utf-8').splitlines()]
++    pats = [p for p in pats if p and not p.startswith('#')]
++    if not pats: raise BuildError(f'--romfs-exclude: {path} lists no pattern')
++    tag = re.sub(r'[^A-Za-z0-9_.-]', '_', path.stem.removeprefix('romfs_exclude_'))
++    return path.resolve(), tag, pats
++
++
++def excluded_build(repo, game, romfs, patched, rules, tag, pats):
++    """--romfs-exclude: the image without the files the patterns match (romfs_image.subset), RomFS.<tag>.img beside the extraction, and a folder of the rewritten modules
++    whose NRO table (nro.tsv) has no row for an NRO whose file left the image, patched_<v>-<tag> (links to the rewritten modules' files, but those of the rows dropped).
++    The host maps every row of nro.tsv at start and the iOS executable embeds it (gen_embed.py), so the app holds only the code of the modules the image can still load:
++    a row stays when its file stays, or when a file that stays has the same SHA-256 (nro_collect.py keeps one row per hash), or when it comes from inside an archive that stays.
++    The image's identity (romfs.id, build_ipa.sh) follows from the new image, so the iPhone takes only this image with this app. Both reused while their inputs are unchanged.
++    Returns (image, rewritten modules' folder)"""
++    src = Path(str(romfs))
++    if not src.is_file(): raise BuildError(f'--romfs-exclude needs a RomFS image, not a folder: {src}')
++    idx = romfs_image.read_index(src)
++    files = {p: (off, size) for p, (d, off, size) in idx.items() if not d}
++    unused = [p for p in pats if not any(fnmatch.fnmatchcase(f, p) for f in files)]
++    if unused: raise BuildError(f'--romfs-exclude {rules.name}: patterns that match no file of {src.name}: {", ".join(unused)}')
++    drop = lambda p: any(fnmatch.fnmatchcase(p, x) for x in pats)
++    gone = {p for p in files if drop(p)}
++    kept_bytes = sum(s for p, (_, s) in files.items() if p not in gone)
++    dst = game / f'RomFS.{tag}.img'
++    stamp = dst.with_name(dst.name + '.key')
++    inputs = fingerprint(romfs_image.file_identity(src), ('files', [rules, Path(romfs_image.__file__)]))
++    if not (dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None):
++        PROG.add(1); PROG.stage('RomFS subset', step=f'{len(files) - len(gone)} of {len(files)} files')
++        rmtree(stamp); rmtree(dst); rmtree(Path(f'{dst}.part'))   # a stale subset first: two of them may not fit
++        need = (kept_bytes + len(idx) * 64) / 2**30
++        if free_gb(game) - need < EXCLUDE_KEEP_FREE_GB:
++            raise BuildError(f'--romfs-exclude: the subset image takes {need:.1f} GB and {free_gb(game):.1f} GB are free on the volume of {game}: less than {EXCLUDE_KEEP_FREE_GB} GB would be left')
++        sid = romfs_image.file_identity(src)
++        n, total, out = romfs_image.subset(src, dst, drop, lambda done, total: PROG.set(done=done, total=total, unit='B'))
++        if romfs_image.file_identity(src) != sid: rmtree(dst); raise BuildError(f'RomFS changed while writing its subset: {src}')
++        atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
++        PROG.end(f'{dst.name}: {n} files, {amount(total, "B")}; {len(out)} files ({amount(sum(s for _, s in out), "B")}) left out')
++    else: say(f'RomFS subset {dst.name}: reused ({amount(dst.stat().st_size, "B")})')
++    # the NRO table
++    rows = (patched / 'nro.tsv').read_text().splitlines() if (patched / 'nro.tsv').is_file() else []
++    kept_sha = set()
++    loose_nro = [p for p in files if p not in gone and p.lower().endswith('.nro')]
++    with open(src, 'rb') as f:
++        for p in loose_nro:
++            off, size = files[p]; f.seek(off); kept_sha.add(hashlib.sha256(f.read(size)).hexdigest())
++    out_rows, dropped = [], []
++    for l in rows:
++        c = l.split('\t')
++        if not l or l.startswith('#') or len(c) < 5 or c[0] == 'refused': out_rows.append(l); continue
++        where = c[4]
++        origin = where.split(' ', 1)[1] if where.startswith('loose ') else where.split(' ', 1)[-1].rsplit('+', 1)[0]
++        if origin in gone and c[1] not in kept_sha: dropped.append(c[0])
++        else: out_rows.append(l)
++    dp = patched.with_name(f'{patched.name}-{tag}')
++    tmp = dp.with_name(dp.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True)
++    gone_mods = set(dropped)
++    for p in sorted(patched.iterdir()):
++        if p.name == 'nro.tsv' or p.name.split('.', 1)[0] in gone_mods: continue
++        os.symlink(p, tmp / p.name)
++    (tmp / 'nro.tsv').write_text('\n'.join(out_rows) + '\n')
++    rmtree(dp); os.replace(tmp, dp)
++    nk = sum(1 for l in out_rows if l and not l.startswith('#') and not l.startswith('refused\t'))
++    code = sum((patched / f'{m}.patched.bin').stat().st_size for m in dropped if (patched / f'{m}.patched.bin').is_file())
++    say(f'rewritten modules without the image\'s missing NROs: {dp} ({nk} NROs kept, {len(dropped)} left out, {amount(code, "B")} of their rewritten code)')
++    return rfs.Path(dst), dp
++
++
+ def stage_external_dlc(work, source):
+     """Pack only the selected directory's current images, in a separate tree from the NSP, dump and NUP extraction cache."""
+     dst = work / 'external-dlc'
+@@ -3270,6 +3347,9 @@ def parse_args(argv):
+     ap.add_argument('--bundle-id', help='the app\'s bundle ID (default: saved Xcode ID when preparing again, else org.nxnative.<base game title ID in lowercase>)')
+     ap.add_argument('--romfs', choices=('bundle', 'separate'), help='bundle = the game files go into the IPA (default: the ROMFS setting, bundle); separate = they stay out of the IPA and the Xcode app: the build is small and fast, and the RomFS image '
+                     'is copied to the phone once per game version with the scripts/push_romfs.sh command printed at the end (the app refuses an image of another version)')
++    ap.add_argument('--romfs-exclude', metavar='PATTERNS', help='one game of a collection: leave out of the game files (RomFS) the files a patterns file names, one fnmatch pattern per line on the path '
++                    'in the RomFS (a path, or NAME for romfs_exclude_NAME.tsv in the game profile\'s folder: FINAL FANTASY X/X-2 HD Remaster has ffx, FFX alone). The image is written as RomFS.NAME.img beside '
++                    'the extracted one, which stays; the NRO modules whose files are left out leave the module table and the app (patched_<version>-NAME). The app takes only that image (its identity). Default: the whole RomFS')
+     ap.add_argument('--shader-files', action=argparse.BooleanOptionalAction, help='an NVN game\'s shader library goes into the IPA as its separate files, not as one file, for install tools that cannot copy '
+                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
+     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
+@@ -3725,6 +3805,10 @@ def main(args=None):
+     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
+     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
+     romfs = packed_romfs(repo, game, app)
++    if getattr(args, 'romfs_exclude', None):   # one game of a collection: a subset image, and the rewritten modules without the NROs it no longer holds
++        rules, tag, pats = exclude_patterns(repo, g, app, args.romfs_exclude)
++        say(f'game files: without what {rules} names ({len(pats)} patterns)')
++        romfs, patched = excluded_build(repo, game, romfs, patched, rules, tag, pats)
+     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
+     if mac_pack:   # a Mac app: the Mac host, then the app packed from it and the build's files
+         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these

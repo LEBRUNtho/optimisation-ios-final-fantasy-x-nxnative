@@ -1,0 +1,78 @@
+# Variante « FINAL FANTASY X seul » : dm/games/0100B3600AE9A000/patches.py et romfs_exclude_ffx.tsv.
+# patches.py : deux mots de 4 octets dans le main 1.0.0 de la cartouche (build ID f7d7c90d32b8da7db4825955e796f454). nnMain démarre
+# FINAL FANTASY X au lieu du lanceur de la collection, et la réinitialisation en jeu relance FINAL FANTASY X.
+# romfs_exclude_ffx.tsv : 22 motifs (lanceur, X-2 et Last Mission, bonus « Will », END_us.mp4, polices coréennes et chinoises du
+# menu pause), pour --romfs-exclude ffx. Image du jeu : 11,65 Go au lieu de 28,9 Go.
+# AVERTISSEMENT : patch_nso.py applique le patches.py du profil à TOUTE construction de ce jeu, avec ou sans --romfs-exclude.
+# Tant que ce fichier est là, on ne peut pas reconstruire la collection complète : elle démarrerait aussi sur FINAL FANTASY X,
+# sans lanceur. Pour la collection, retirer patches.py, puis reconstruire.
+# Le retrait de END_us.mp4 a été décidé pour une construction en français dont les listes de vidéos étaient échangées par un patch
+# tiers de voix japonaises ; voir NOTES.md, section 3.
+# Dépendances : 00 (profil) et 01 (--romfs-exclude) pour servir ; s'applique seul (fichiers nouveaux).
+# Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
+
+diff --git a/dm/games/0100B3600AE9A000/patches.py b/dm/games/0100B3600AE9A000/patches.py
+new file mode 100644
+index 0000000..824ce3e
+--- /dev/null
++++ b/dm/games/0100B3600AE9A000/patches.py
+@@ -0,0 +1,17 @@
++# FINAL FANTASY X/X-2 HD Remaster (0100B3600AE9A000), packed as FINAL FANTASY X alone: the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every
++# profile's patches.py and applies those of a module's NSO build ID; CUTS as described there ("Registered patches").
++# nnMain (main+0x3eb0) keeps the program to run in w21, 0 (the collection's launcher, rom:/nro/ffx_GameLauncher.nro) at start; the launcher only returns 1 (FFX) for it.
++# The jump table at 0x30f860 runs LoadAndRun<LAUNCHER_MODULE_INFO> (0x43d0) for 0, LoadAndRun<FFX_MODULE_INFO> (0x4830) for 1.
++CUTS = {
++  # v0 main
++  'f7d7c90d32b8da7db4825955e796f454': [
++    (0x40cc, 'f5031f2a', '35008052', 'nnMain: the first program is FINAL FANTASY X (mov w21, #1) instead of the launcher (mov w21, wzr)'),
++    (0x4124, 'ab000094', 'c3010094', 'nnMain, program 0: LoadAndRun<FFX> (bl 0x4830) instead of LoadAndRun<LAUNCHER> (bl 0x43d0): the in-game reset to the launcher starts FFX again'),
++  ],
++}
++
++# How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md)
++BINDING = [
++    {'what': 'nnMain: FFX first and in place of the launcher', 'now': 'build', 'goal': 'build', 'purpose': 'runtime',
++     'why': "this port ships FINAL FANTASY X alone (build_ipa_from_nsp.py --romfs-exclude ffx): the launcher's other programs are not in the image; a build of the whole collection removes this file"},
++]
+diff --git a/dm/games/0100B3600AE9A000/romfs_exclude_ffx.tsv b/dm/games/0100B3600AE9A000/romfs_exclude_ffx.tsv
+new file mode 100644
+index 0000000..c57270a
+--- /dev/null
++++ b/dm/games/0100B3600AE9A000/romfs_exclude_ffx.tsv
+@@ -0,0 +1,36 @@
++# FINAL FANTASY X alone (build_ipa_from_nsp.py --romfs-exclude ffx): the files of the RomFS left out of the image, one pattern per line (fnmatch on the guest path, '*' also
++# matches '/'; text after a tab is a note). Every pattern must match at least one file. The NRO modules whose files are left out leave the module table too (nro.tsv), unless a
++# file that stays has the same SHA-256. Kept: FFX and Eternal Calm's data (FFX_Data.vbf, FFX_Data/, nro/ffx_phyreApp_2015.nro, the 583 FFX magic modules), Common_Data.vbf whole,
++# the small shared files, and copyright/copyright_FFX.raw and copyright_launcher.raw (main opens them itself, an OpenFile that fails asserts).
++# Goes with this profile's patches.py: main starts FINAL FANTASY X itself and never loads the launcher. Without it, keep the launcher's lines below.
++# Measured on the v0 cartridge image.
++# The collection's launcher (its module and its archive), never loaded with patches.py
++nro/ffx_GameLauncher.nro
++.nrr/ffx_GameLauncher.nrr
++data/metamenu.vbf	0.087 GB
++# FFX-2 and Last Mission (Last Mission runs in the FFX-2 module)
++data/FFX2_Data.vbf	6.457 GB
++data/FFX2_sharedconfig.ini
++FFX-2_Data/*	FFX-2's movies, 4.952 GB
++nro/ffx2_phyreApp_2015.nro
++.nrr/ffx2_phyreApp_2015.nrr
++nro/magicFiles/FFX-2/*	845 modules
++.nrr/magicFiles/FFX-2/*
++copyright/copyright_FFX-2.raw
++# The bonus "Will" (its program and both movies; the small subtitle files under MetaMenu/ stay: FFX's module names /MetaMenu/.../timestamp_%s.txt)
++nro/SideStory.nro
++.nrr/SideStory.nrr
++MetaMenu/GameData/PS3Data/Video/Asia/SideStory.mp4	2.000 GB
++MetaMenu/GameData/PS3Data/Video/US/SideStory.mp4	1.940 GB
++# FFX's ending movie of the US list. The movie list FFX reads is picked by LocalizationManager's master version (nro484 0x2660d0): with a third-party IPS patch that swaps the movie lists, the
++# Japanese list for master version 1 (system language en, fr, es, de, it), whose ending is END_asia.mp4; END_us.mp4 is only on the US list, read for master version 0
++# (system language ja). Wrong for a build in Japanese (DM_LANG=ja)
++FFX_Data/GameData/PS3Data/Video/END_us.mp4	1.042 GB
++# The Korean and Chinese fonts of the pause menu: GetLocalizationFontFile (nro484 0x247440, nro815 the same table) takes the font from a table indexed by the text
++# language (ja 0, en 1, fr 2, es 3, de 4, it 5: TBUDGoStd-Bold; ko 9: KoreanAMJB; zh-TW 10: DFFN_R7; zh-CN 11: DFGB_H5). Wrong for a build in Korean or Chinese
++pause_menu/Fonts/DFFN_R7.TTC
++pause_menu/Fonts/DFFN_R7/*
++pause_menu/Fonts/DFGB_H5.TTC
++pause_menu/Fonts/DFGB_H5/*
++pause_menu/Fonts/KoreanAMJB.ttf
++pause_menu/Fonts/KoreanAMJB/*
