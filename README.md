@@ -90,6 +90,19 @@ python3 scripts/build_ipa_from_nsp.py <dossier contenant le jeu> -k <prod.keys> 
 - `--app-name FFX --app-title "FINAL FANTASY X"` : « FINAL FANTASY X » serait coupé sous l'icône. Sans `--icon`, l'icône est celle de la collection, lue dans la copie du jeu.
 - La version essayée a été construite avec `DM_NRO_PATCHES` pointant vers des patchs IPS tiers (voix japonaises), non fournis ici. Le fichier `romfs_exclude_ffx.tsv` en tient compte pour un fichier : voir `NOTES.md`, section 3.3.
 
+### Voix japonaises (facultatif)
+
+Pour jouer avec les textes dans sa langue et les voix japonaises, la version essayée utilise l'undub de masagrator : [Final Fantasy X/X-2 Undub](https://gamebrew.org/wiki/Final_Fantasy_X_X-2_Undub_Switch) (version du 28/04/2019). Tout le mérite de ce patch revient à son auteur. Il n'est pas redistribué ici : il se télécharge depuis sa page.
+
+Une fois l'archive décompressée, seuls les trois fichiers `.ips` du dossier `Atmosphere/nro_patches/FFX_undub/` servent. Les indiquer à la construction :
+
+```sh
+DM_NRO_PATCHES=<dossier décompressé>/Atmosphere/nro_patches \
+  python3 scripts/build_ipa_from_nsp.py ...
+```
+
+Sans cette variable, le jeu garde les voix de sa version d'origine.
+
 ## Défauts connus, non corrigés
 
 - Aucune vidéo du jeu n'a été jouée avec l'image réduite.
