@@ -4,6 +4,8 @@
 # Le projet Xcode se génère avec xcodegen generate --spec project.yml (voir son README.md).
 # Remarque : le README du banc garde la commande cd dm/ios/tests/duo de la copie d'origine ; pour ce banc, il faut se placer dans
 # dm/ios/tests/duo-ffx.
+# L'app du banc démarre avec DM_LANG=fr (comme une construction -l fr) ; SIMCTL_CHILD_DM_LANG=en-US pour les mots anglais.
+# Le test testFfxWordsFollowTheGameLanguage vérifie les deux langues.
 # Dépendances : s'applique seul (fichiers nouveaux) ; les sources que compile le banc doivent avoir 05 et 06.
 # Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
 
@@ -20,13 +22,15 @@ index 0000000..de4db43
 +*.py[cod]
 diff --git a/dm/ios/tests/duo-ffx/README.md b/dm/ios/tests/duo-ffx/README.md
 new file mode 100644
-index 0000000..9369f78
+index 0000000..f93c0be
 --- /dev/null
 +++ b/dm/ios/tests/duo-ffx/README.md
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,32 @@
 +# iOS layout and input harness (Duo harness)
 +
 +This XCTest app compiles the production iOS gamepad, layout and hosting-controller code with inert host-runtime stubs. Its fixture `game_profile.h` supplies no game data, so the harness does not generate or require a game profile or extracted files.
++
++The app starts with `DM_LANG=fr`, as an IPA built with `-l fr`: FINAL FANTASY X's gamepad words and in-game menu rows in French. Launch with `SIMCTL_CHILD_DM_LANG=en-US` (or any language other than French) for their English words.
 +
 +The Simulator unit tests cover portrait and landscape layout, safe areas, valid and invalid division regions, 16:9 fitting and the Fill picture, touch hit ownership (the menu button against − / +), multitouch and video coordinates, pose-change input release, the in-game menu's layout pick and its live settings (picture, console mode, rumble, frame-rate counter) on the production root view controller, the drawable's pixel cap, the Rotation setting's orientation masks and live in-game switch (the harness's app delegate answers as the production one, `main.m`), controller-to-player slots, stale controller callbacks, and preservation of a seeded controller-motion sample across layout changes. The optional virtual-controller case runs when Simulator exposes one. They use synthetic touches, controller snapshots, hinge statuses and division callbacks; they do not exercise UIKit's own hit-testing of real touches, the menu's presentation or system touch cancellation.
 +
@@ -56,10 +60,10 @@ index 0000000..9369f78
 +```
 diff --git a/dm/ios/tests/duo-ffx/Sources/DuoHarnessApp.m b/dm/ios/tests/duo-ffx/Sources/DuoHarnessApp.m
 new file mode 100644
-index 0000000..75435a7
+index 0000000..51e6b7b
 --- /dev/null
 +++ b/dm/ios/tests/duo-ffx/Sources/DuoHarnessApp.m
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,255 @@
 +#import <UIKit/UIKit.h>
 +#import "DmLayout.h"
 +#import "DuoHarnessRuntime.h"
@@ -113,8 +117,8 @@ index 0000000..75435a7
 +    UIView *pad = [root valueForKey:@"pad"]; CGRect b = pad.bounds;
 +    for (NSString *step in [@(demo) componentsSeparatedByString:@","]) {
 +        if ([step isEqual:@"stick"]) { CGPoint p = CGPointMake(CGRectGetMinX(b) + 0.22 * b.size.width, CGRectGetMinY(b) + 0.58 * b.size.height); DuoDemoPress(pad, p, CGPointMake(p.x + 34, p.y - 22), NO); }
-+        else if ([step isEqual:@"drawer"]) { UIView *m = DuoFindLabel(pad, @"Plus de touches"); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], YES); }
-+        else if ([step isEqual:@"ok"]) { UIView *m = DuoFindLabel(pad, @"Valider"); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], NO); }
++        else if ([step isEqual:@"drawer"]) { UIView *m = (DuoFindLabel(pad, @"Plus de touches") ?: DuoFindLabel(pad, @"More keys")); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], YES); }
++        else if ([step isEqual:@"ok"]) { UIView *m = (DuoFindLabel(pad, @"Valider") ?: DuoFindLabel(pad, @"Confirm")); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], NO); }
 +        else if ([step isEqual:@"gear"]) {   // the in-game menu opened as a tap on the gear opens it (UIKit's private presenter: the harness only, for a screenshot)
 +            for (UIView *v in pad.subviews) if ([NSStringFromClass(v.class) isEqual:@"DmMenuButton"]) {
 +                UIContextMenuInteraction *i = ((UIButton *)v).contextMenuInteraction; SEL sel = NSSelectorFromString(@"_presentMenuAtLocation:");
@@ -124,7 +128,7 @@ index 0000000..75435a7
 +                else NSLog(@"DuoHarness: FFX_DEMO gear: no presenter");
 +            }
 +        }
-+        else if ([step isEqual:@"right"]) { UIView *m = DuoFindLabel(pad, @"Croix droite"); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], NO); }
++        else if ([step isEqual:@"right"]) { UIView *m = (DuoFindLabel(pad, @"Croix droite") ?: DuoFindLabel(pad, @"D-pad right")); if (m) DuoDemoPress(pad, [m.superview convertPoint:m.center toView:pad], [m.superview convertPoint:m.center toView:pad], NO); }
 +        NSLog(@"DuoHarness: FFX_DEMO %@", step);
 +    }
 +}
@@ -161,6 +165,8 @@ index 0000000..75435a7
 +    // Synthetic touches should not start device motion or trigger hardware feedback.
 +    setenv("DM_MOTION", "0", 1);
 +    setenv("DM_TOUCH_HAPTICS", "0", 1);
++    // The game language, as an IPA built with -l fr has it (main.m sets DM_LANG from DMLanguage): the gamepad's words and the menu in French; SIMCTL_CHILD_DM_LANG=en-US for English
++    setenv("DM_LANG", "fr", 0);
 +    return YES;
 +}
 +- (UISceneConfiguration *)application:(UIApplication *)application
@@ -687,10 +693,10 @@ index 0000000..aa3bc6e
 +}
 diff --git a/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m b/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m
 new file mode 100644
-index 0000000..c0eb6e9
+index 0000000..10a6fb2
 --- /dev/null
 +++ b/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m
-@@ -0,0 +1,2260 @@
+@@ -0,0 +1,2293 @@
 +#import <XCTest/XCTest.h>
 +#import <GameController/GameController.h>
 +#import <QuartzCore/CAMetalLayer.h>
@@ -2573,6 +2579,39 @@ index 0000000..c0eb6e9
 +    return pad;
 +}
 +- (void)fxContext:(int)ctx pad:(UIView *)pad { duo_harness_ffx_set(ctx, 1); [pad performSelector:NSSelectorFromString(@"ffxPoll")]; [pad layoutIfNeeded]; }
++// The gamepad's words follow the game language as the app's texts do (DmGamepad.m fxWord, dm_lang_french): French in a French build (fr, fr-CA), English in any other
++- (void)testFfxWordsFollowTheGameLanguage {
++    const char *was = getenv("DM_LANG"); NSString *saved = was ? @(was) : nil;
++    CGRect b = CGRectMake(0, 0, 951, 669);
++    for (NSString *lang in @[@"fr", @"fr-CA"]) {
++        setenv("DM_LANG", lang.UTF8String, 1);
++        UIView *pad = [self fxPad:b insets:UIEdgeInsetsZero context:1];
++        XCTAssertNotNil([self ffxPlate:@"Retour" inPad:pad], @"%@", lang); XCTAssertNil([self ffxPlate:@"Back" inPad:pad], @"%@", lang);
++        XCTAssertEqualObjects([self fxView:@"Valider" inPad:pad].accessibilityValue, @"Action", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_switch_title(0)), @"Rencontres aléatoires", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choices_title()), @"Manette tactile", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choice_option(1, 0)), @"100\u00a0%", @"%@", lang);
++    }
++    for (NSString *lang in @[@"en-US", @"en-GB", @"de"]) {
++        setenv("DM_LANG", lang.UTF8String, 1);
++        UIView *pad = [self fxPad:b insets:UIEdgeInsetsZero context:1];
++        XCTAssertNotNil([self ffxPlate:@"Back" inPad:pad], @"%@", lang); XCTAssertNotNil([self ffxPlate:@"Menu" inPad:pad], @"%@", lang);
++        XCTAssertNil([self ffxPlate:@"Retour" inPad:pad], @"%@", lang);
++        XCTAssertEqualObjects([self fxView:@"Confirm" inPad:pad].accessibilityValue, @"Action", @"%@", lang);
++        XCTAssertNotNil([self fxView:@"Stick guide" inPad:pad], @"%@", lang);
++        [self fxContext:3 pad:pad];
++        XCTAssertNotNil([self ffxPlate:@"Defend" inPad:pad], @"%@", lang); XCTAssertNotNil([self ffxPlate:@"Switch" inPad:pad], @"%@", lang);
++        XCTAssertEqualObjects([self fxView:@"Confirm" inPad:pad].accessibilityValue, @"Confirm", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_switches_title()), @"Boosters", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_switch_title(0)), @"Random encounters", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choices_title()), @"Touch controls", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choice_title(0)), @"Button size", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choice_option(1, 0)), @"100%", @"%@", lang);
++        XCTAssertEqualObjects(@(dm_game_choice_option(2, 1)), @"Hidden", @"%@", lang);
++    }
++    if (saved) setenv("DM_LANG", saved.UTF8String, 1); else unsetenv("DM_LANG");
++    duo_harness_ffx_set(-9, -9);
++}
 +typedef struct { CGRect bounds; UIEdgeInsets insets; const char *name; BOOL persoRoom; } FxShape;
 +static const FxShape kFxShapes[] = {
 +    {{{0, 0}, {951, 669}}, {0, 0, 34, 0}, "Duo unfolded", YES},

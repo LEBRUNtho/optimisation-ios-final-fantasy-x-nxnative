@@ -15,9 +15,9 @@ nxnative turns a Switch game you own a copy of into a native iOS app. Standard s
 - FINAL FANTASY X alone: the game starts without the collection launcher, and the game data image goes from 28.9 GB to 11.65 GB. X-2, Last Mission and the « Will » bonus are not offered in this variant.
 - A general option `--romfs-exclude` to build a single game from a collection, with a table of NRO modules reduced to what remains in the image.
 - A variable `DM_NRO_PATCHES` to apply IPS patches to the NRO modules during the build (no patch is provided; for Japanese voices, the undub by masagrator can be downloaded from [its GameBrew page](https://gamebrew.org/wiki/Final_Fantasy_X_X-2_Undub_Switch), see the section [Japanese voices](#japanese-voices-optional)).
-- A touch controller specific to the game, in French, whose buttons follow what the game shows (field, menu, combat): stick or D-pad, « Action » (Action) or « Valider » (Confirm), Pause, Retour (Back), Menu, Relève (Swap), Défense (Defend), a « ••• » drawer for rare buttons, and controls for the Overdrives of Auron, Lulu, Tidus and Wakka. Layouts for iPhone, iPhone Duo folded and unfolded, and iPad.
+- A touch controller specific to the game, in French when the game is built in French and in English otherwise, whose buttons follow what the game shows (field, menu, combat): stick or D-pad, « Action » (Action) or « Valider » (Confirm), Pause, Retour (Back), Menu, Relève (Swap), Défense (Defend), a « ••• » drawer for rare buttons, and controls for the Overdrives of Auron, Lulu, Tidus and Wakka. Layouts for iPhone, iPhone Duo folded and unfolded, and iPad.
 - At launch, the game's five main buttons are reset to their original mapping if they were changed.
-- The app in French (startup screen, gear menu, iCloud save dialogs), when the game is built in French.
+- The app in French (startup screen, gear menu, iCloud save dialogs), when the game is built in French. In any other language, the app keeps the English texts of nxnative.
 - In the gear menu, two sections specific to the game: « Manette tactile » (Touch controller: size and opacity of the buttons, controller shown or hidden) and « Boosters » (Boosters: random encounters switch).
 - The game pauses while the gear menu is open.
 - A workaround for GPU restarts by iOS, which caused brief flickers.
@@ -50,7 +50,7 @@ They all apply on nxnative at commit `c56ec4d7e411662949a199e87d41aef6d7b64e2c`,
 | `patchs/03-nro-patches-ips.patch` | variable `DM_NRO_PATCHES` | none |
 | `patchs/04-parade-redemarrages-gpu.patch` | workaround for GPU restarts | none |
 | `patchs/05-manette-ffx.patch` | game controller, interface with the host (`hle_ffx_touch.c`), Overdrives, reset of the default buttons | none |
-| `patchs/06-francais-menu-pause.patch` | French for the app, game sections in the gear menu, pause under the menu | 05 |
+| `patchs/06-francais-menu-pause.patch` | French for the app, language of the controller labels, game sections in the gear menu, pause under the menu | 05 |
 | `patchs/07-app-title.patch` | option `--app-title` | 06 (neighbouring lines) |
 | `patchs/08-banc-simulateur.patch` | test bench `dm/ios/tests/duo-ffx` | 05 and 06 |
 | `patchs/09-correctifs-hote.patch` | save date outside the calendar, names of the image entries in `DM_FSLOG` | none |
@@ -93,7 +93,7 @@ python3 scripts/build_ipa_from_nsp.py <dossier contenant le jeu> -k <prod.keys> 
 
 - `--romfs separate`: the game data stay outside the IPA; the reduced image (`RomFS.ffx.img`, 11.65 GB) is copied once into the app, by cable, with the `scripts/push_romfs.sh` command shown at the end of the build.
 - `--romfs-exclude ffx`: FINAL FANTASY X alone (patches 01 and 02). Without this option and without `patches.py`, you get the full collection (28.9 GB).
-- `-l fr`: game and app in French, the language of the controller labels.
+- `-l fr`: game, app and controller labels in French. With any other language (`-l en-US` for example, or no `-l`), the controller labels and the game sections of the gear menu are in English, and the app keeps the English texts of nxnative. The controller follows the game language the app starts with: the one given to `-l`, or the one picked later in the app's settings.
 - `--bundle-id`: replace with your own identifier. Signing the IPA is done with your own means. The tested version was signed with a profile that has the « Extended Virtual Addressing » capability: without it, the full collection stopped right at startup, for lack of address space for its 1,432 NRO modules. For FINAL FANTASY X alone (584 modules), the test without this capability was not done.
 - `--app-name FFX --app-title "FINAL FANTASY X"`: « FINAL FANTASY X » would be cut off under the icon. Without `--icon`, the icon is the collection's, read from the copy of the game.
 - The tested version was built with `DM_NRO_PATCHES` pointing to third party IPS patches (Japanese voices), not provided here. The file `romfs_exclude_ffx.tsv` takes this into account for one file: see `NOTES.md`, section 3.3.
@@ -154,9 +154,9 @@ nxnative transforme un jeu Switch dont on possède une copie en application iOS 
 - FINAL FANTASY X seul : le jeu démarre sans le lanceur de la collection, et l'image des données du jeu passe de 28,9 Go à 11,65 Go. X-2, Last Mission et le bonus « Will » ne sont pas proposés dans cette variante.
 - Une option générale `--romfs-exclude` pour construire un seul jeu d'une collection, avec une table des modules NRO réduite à ce qui reste dans l'image.
 - Une variable `DM_NRO_PATCHES` pour appliquer des patchs IPS aux modules NRO pendant la construction (aucun patch n'est fourni ; pour les voix japonaises, l'undub de masagrator se télécharge depuis [sa page GameBrew](https://gamebrew.org/wiki/Final_Fantasy_X_X-2_Undub_Switch), voir la section [« Voix japonaises »](#voix-japonaises-facultatif)).
-- Une manette tactile propre au jeu, en français, dont les touches suivent ce que montre le jeu (terrain, menu, combat) : stick ou croix, « Action » ou « Valider », Pause, Retour, Menu, Relève, Défense, un tiroir « ••• » pour les touches rares, et des commandes pour les Overdrive d'Auron, Lulu, Tidus et Wakka. Dispositions pour iPhone, iPhone Duo plié et déplié, et iPad.
+- Une manette tactile propre au jeu, en français quand le jeu est construit en français et en anglais sinon, dont les touches suivent ce que montre le jeu (terrain, menu, combat) : stick ou croix, « Action » ou « Valider », Pause, Retour, Menu, Relève, Défense, un tiroir « ••• » pour les touches rares, et des commandes pour les Overdrive d'Auron, Lulu, Tidus et Wakka. Dispositions pour iPhone, iPhone Duo plié et déplié, et iPad.
 - Au lancement, les cinq touches principales du jeu sont remises à leur affectation d'origine si elles ont été changées.
-- L'app en français (écran de démarrage, menu de la roue crantée, dialogues des sauvegardes iCloud), quand le jeu est construit en français.
+- L'app en français (écran de démarrage, menu de la roue crantée, dialogues des sauvegardes iCloud), quand le jeu est construit en français. Dans toute autre langue, l'app garde les textes anglais de nxnative.
 - Dans le menu de la roue crantée, deux sections propres au jeu : « Manette tactile » (taille et opacité des touches, manette affichée ou masquée) et « Boosters » (interrupteur des combats aléatoires).
 - Le jeu se met en pause tant que le menu de la roue crantée est ouvert.
 - Une parade aux redémarrages du GPU par iOS, qui causaient de brefs clignotements.
@@ -189,7 +189,7 @@ Tous s'appliquent sur nxnative au commit `c56ec4d7e411662949a199e87d41aef6d7b64e
 | `patchs/03-nro-patches-ips.patch` | variable `DM_NRO_PATCHES` | aucun |
 | `patchs/04-parade-redemarrages-gpu.patch` | parade aux redémarrages du GPU | aucun |
 | `patchs/05-manette-ffx.patch` | manette du jeu, interface avec l'hôte (`hle_ffx_touch.c`), Overdrive, remise des touches par défaut | aucun |
-| `patchs/06-francais-menu-pause.patch` | français de l'app, sections du jeu dans le menu de la roue, pause sous le menu | 05 |
+| `patchs/06-francais-menu-pause.patch` | français de l'app, langue des libellés de la manette, sections du jeu dans le menu de la roue, pause sous le menu | 05 |
 | `patchs/07-app-title.patch` | option `--app-title` | 06 (lignes voisines) |
 | `patchs/08-banc-simulateur.patch` | banc d'essai `dm/ios/tests/duo-ffx` | 05 et 06 |
 | `patchs/09-correctifs-hote.patch` | date de sauvegarde hors calendrier, noms des entrées d'image dans `DM_FSLOG` | aucun |
@@ -230,7 +230,7 @@ python3 scripts/build_ipa_from_nsp.py <dossier contenant le jeu> -k <prod.keys> 
 
 - `--romfs separate` : les données du jeu restent hors de l'IPA ; l'image réduite (`RomFS.ffx.img`, 11,65 Go) se copie une fois dans l'application, par câble, avec la commande `scripts/push_romfs.sh` affichée à la fin de la construction.
 - `--romfs-exclude ffx` : FINAL FANTASY X seul (patchs 01 et 02). Sans cette option et sans `patches.py`, on obtient la collection complète (28,9 Go).
-- `-l fr` : jeu et app en français, langue des libellés de la manette.
+- `-l fr` : jeu, app et libellés de la manette en français. Avec toute autre langue (`-l en-US` par exemple, ou sans `-l`), les libellés de la manette et les sections du jeu dans le menu de la roue sont en anglais, et l'app garde les textes anglais de nxnative. La manette suit la langue du jeu au démarrage de l'app : celle donnée à `-l`, ou celle choisie ensuite dans les réglages de l'app.
 - `--bundle-id` : à remplacer par son propre identifiant. La signature de l'IPA se fait avec ses propres moyens. La version essayée était signée avec un profil qui a la capacité « Extended Virtual Addressing » : sans elle, la collection complète s'arrêtait dès le démarrage, faute d'espace d'adressage pour ses 1 432 modules NRO. Pour FINAL FANTASY X seul (584 modules), l'essai sans cette capacité n'a pas été fait.
 - `--app-name FFX --app-title "FINAL FANTASY X"` : « FINAL FANTASY X » serait coupé sous l'icône. Sans `--icon`, l'icône est celle de la collection, lue dans la copie du jeu.
 - La version essayée a été construite avec `DM_NRO_PATCHES` pointant vers des patchs IPS tiers (voix japonaises), non fournis ici. Le fichier `romfs_exclude_ffx.tsv` en tient compte pour un fichier : voir `NOTES.md`, section 3.3.

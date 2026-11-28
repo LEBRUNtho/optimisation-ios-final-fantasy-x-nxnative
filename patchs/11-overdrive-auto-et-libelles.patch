@@ -4,6 +4,8 @@
 # un interrupteur par personnage (Tidus, Auron, Wakka, Lulu), eteints par defaut ; l'hote fait
 # alors la saisie a la place du joueur. Lie au build du jeu (bloc statique des Overdrive).
 # Jamais verifie pour Lulu, a la main comme en automatique.
+# Hors francais (voir 06) : « Passer » devient « Defend », « Sauter » « Skip », « Overdrive auto »
+# « Auto Overdrive », « Aucun » « None ».
 diff --git a/dm/host/hle_ffx_touch.c b/dm/host/hle_ffx_touch.c
 index 978a22b..7d3aa0e 100644
 --- a/dm/host/hle_ffx_touch.c
@@ -77,10 +79,10 @@ index 978a22b..7d3aa0e 100644
      static const uint32_t order[10] = {B_LEFT, B_UP, B_DOWN, B_RIGHT, B_Y, B_X, B_B, B_A, B_L, B_R}; static const uint16_t ps2[10] = {0x8000, 0x1000, 0x4000, 0x2000, 0x80, 0x10, 0x40, 0x20, 0x04, 0x08};
      if (od_input() != OD_AURON) return 0;
 diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
-index 534a169..1fabd11 100644
+index 56747b2..acf335f 100644
 --- a/dm/ios/Sources/DmGameMenu.h
 +++ b/dm/ios/Sources/DmGameMenu.h
-@@ -19,6 +19,11 @@ const char *dm_game_switches_title(void);     // the section's title
+@@ -20,6 +20,11 @@ const char *dm_game_switches_title(void);     // the section's title
  const char *dm_game_switch_title(int i);
  int dm_game_switch_state(int i);              // 1 on, 0 off, -1 not known yet (the row is disabled)
  void dm_game_switch_toggle(int i);
@@ -93,10 +95,10 @@ index 534a169..1fabd11 100644
  int dm_game_choices(void);                    // how many (0: no section)
  const char *dm_game_choices_title(void);      // the section's title
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index 4e4c839..1393b64 100644
+index c45d5ef..dd9b06e 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -147,7 +147,7 @@ static void phone_motion_start(UIView *body) {
+@@ -147,18 +147,18 @@ static void phone_motion_start(UIView *body) {
  static const struct { uint32_t key; NSString *title, *symbol, *label; BOOL trailing; } k_fb[FB_N] = {
      {DM_BTN_X, @"Menu", @"line.3.horizontal"}, {DM_BTN_B, @"Retour", @"arrow.uturn.backward"}, {DM_BTN_L, @"Relève", @"arrow.left.arrow.right"},
      {DM_BTN_PLUS, @"Pause", @"pause.fill"},   // + is "Pause" everywhere (it also skips a scene)
@@ -105,7 +107,21 @@ index 4e4c839..1393b64 100644
      {0, @"", @"ellipsis", @"Plus de touches"},
      {DM_BTN_L, @"Perso", @"arrowtriangle.left.fill", @"Perso ◀", YES}, {DM_BTN_R, @"Perso", @"arrowtriangle.right.fill", @"Perso ▶", YES}};
  static BOOL ffxZones(void) { return !strcmp(DM_GAME_ID, "0100B3600AE9A000") || !strcmp(DM_GAME_ID, "0100BC300CB48000"); }
-@@ -249,6 +249,9 @@ - (void)layoutSubviews {
+ // The gamepad's words follow the game language as the app's texts do (dm_lang_french: DmText, LauncherSettings.swift): the French words of this file are the source, and in
+ // any other language each one reads as its English one below, the name FINAL FANTASY X's English text uses where it has one. A word not listed reads the same in both
+ static const char *const k_fx_english[][2] = {
+-    {"Retour", "Back"}, {"Relève", "Switch"}, {"Défense", "Defend"}, {"Plus de touches", "More keys"}, {"Perso", "Char"}, {"Perso ◀", "Char ◀"}, {"Perso ▶", "Char ▶"},
+-    {"Aide", "Help"}, {"État", "Status"}, {"Passer", "Skip"}, {"Marcher", "Walk"}, {"Repère du stick", "Stick guide"},
++    {"Retour", "Back"}, {"Relève", "Switch"}, {"Passer", "Defend"}, {"Passer son tour", "Defend"}, {"Plus de touches", "More keys"}, {"Perso", "Char"}, {"Perso ◀", "Char ◀"}, {"Perso ▶", "Char ▶"},
++    {"Aide", "Help"}, {"État", "Status"}, {"Sauter", "Skip"}, {"Marcher", "Walk"}, {"Repère du stick", "Stick guide"},
+     {"Croix haut", "D-pad up"}, {"Croix droite", "D-pad right"}, {"Croix bas", "D-pad down"}, {"Croix gauche", "D-pad left"}, {"Valider", "Confirm"}, {"Tiroir", "Drawer"},
+     {"Touche ", "Key "}, {"gauche", "left"}, {"haut", "up"}, {"bas", "down"}, {"droite", "right"}, {"Tourner", "Rotate"},
+-    {"Rencontres aléatoires coupées", "Random encounters off"}, {"Rencontres aléatoires", "Random encounters"},
++    {"Rencontres aléatoires coupées", "Random encounters off"}, {"Rencontres aléatoires", "Random encounters"}, {"Overdrive auto", "Auto Overdrive"}, {"Aucun", "None"},
+     {"Manette tactile", "Touch controls"}, {"Taille des touches", "Button size"}, {"Normale", "Normal"}, {"Petite", "Small"}, {"Grande", "Large"},
+     {"Opacité des touches", "Button opacity"}, {"100\u00a0%", "100%"}, {"70\u00a0%", "70%"}, {"45\u00a0%", "45%"}, {"25\u00a0%", "25%"},
+     {"Manette à l'écran", "On-screen controls"}, {"Affichée", "Shown"}, {"Masquée", "Hidden"},
+@@ -267,6 +267,9 @@ - (void)layoutSubviews {
  int dm_ffx_od_keys(uint32_t *keys, int max);  // Auron: the distinct keys asked, in a fixed order (left, up, down, right, Y, X, B, A, L, R), as host button bits; the count
  void dm_ffx_od_key(uint32_t key, int down);   // hold / release a key
  void dm_ffx_od_stick(float x, float y);       // x right, y up, each -1 … 1; 0, 0 lets go
@@ -115,15 +131,15 @@ index 4e4c839..1393b64 100644
  enum { OD_NONE, OD_GAUGE, OD_KEYS, OD_STICK, OD_REELS };
  enum { OD_KEYS_MAX = 10, OD_IDX_STICK = 100 };   // a touch's owner: C_OD | index << 8, 0 the A button, 1 … the keys, OD_IDX_STICK the stick
  // A round or rounded-square control of the overdrives: drawn only (the pad hit-tests it), its fill brighter and the whole a little smaller while pressed
-@@ -430,6 +433,7 @@ - (instancetype)initWithFrame:(CGRect)f {
-             _moon.userInteractionEnabled = NO; _moon.hidden = YES; _moon.accessibilityLabel = @"Rencontres aléatoires coupées";
+@@ -447,6 +450,7 @@ - (instancetype)initWithFrame:(CGRect)f {
+             _moon.userInteractionEnabled = NO; _moon.hidden = YES; _moon.accessibilityLabel = fxWord(@"Rencontres aléatoires coupées");
              [self addSubview:_moon];
              _ffxCtx = dm_ffx_context(); _ffxEnc = dm_ffx_encounters(); _ffxFront = -1;
 +            dm_ffx_od_auto((int)[NSUserDefaults.standardUserDefaults integerForKey:k_od_auto_key] & 15);   // the saved "Overdrive auto" mask, before the first battle
              __weak typeof(self) weak = self;
              NSTimer *poll = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *tm) {
                  typeof(self) me = weak; if (!me) { [tm invalidate]; return; }
-@@ -732,7 +736,7 @@ static unsigned ffxSet(int ctx, int left[3], int *nl, int right[3], int *nr) {
+@@ -749,7 +753,7 @@ static unsigned ffxSet(int ctx, int left[3], int *nl, int right[3], int *nr) {
      switch (ctx) {
      case 1: P(left, nl, FB_PAUSE); P(right, nr, FB_MENU); P(right, nr, FB_BACK); break;
      case 2: P(left, nl, FB_PAUSE); P(right, nr, FB_BACK); break;   // the game's own pause screen counts as a menu: Pause there resumes
@@ -132,7 +148,7 @@ index 4e4c839..1393b64 100644
      case 0: P(left, nl, FB_PAUSE); P(right, nr, FB_MENU); P(right, nr, FB_BACK); break;
      default: break;
      }
-@@ -943,8 +947,8 @@ static int fxDrawerSpecs(int ctx, FxKeySpec *o) {
+@@ -960,8 +964,8 @@ static int fxDrawerSpecs(int ctx, FxKeySpec *o) {
              K(DM_BTN_ZL, @"Page", @"arrowtriangle.up.fill", @"Page ▲", NO); K(DM_BTN_ZR, @"Page", @"arrowtriangle.down.fill", @"Page ▼", NO);
              K(DM_BTN_MINUS, @"Aide", nil, @"Aide", NO); K(DM_BTN_X, @"État", nil, @"État", NO); break;
      case 3: K(DM_BTN_R, @"CTB", nil, @"CTB", NO); K(DM_BTN_ZL, @"Page", @"arrowtriangle.up.fill", @"Page ▲", NO); K(DM_BTN_ZR, @"Page", @"arrowtriangle.down.fill", @"Page ▼", NO);
@@ -143,7 +159,7 @@ index 4e4c839..1393b64 100644
      case 0: K(DM_BTN_L, @"L", nil, @"L", NO); K(DM_BTN_R, @"R", nil, @"R", NO); K(DM_BTN_ZL, @"ZL", nil, @"ZL", NO); K(DM_BTN_ZR, @"ZR", nil, @"ZR", NO);
              K(DM_BTN_Y, @"Y", nil, @"Y", NO); K(DM_BTN_MINUS, @"−", nil, @"−", NO); break;
      default: break;
-@@ -1946,15 +1950,39 @@ int front_ctrl_support(int min, int max) {
+@@ -1963,15 +1967,39 @@ int front_ctrl_support(int min, int max) {
  // ---- The game's own switches in the in-game menu (DmGameMenu.h, GameMenu.swift: a section of their own) ----
  // FINAL FANTASY X/X-2 only (a game of the collection running): one row per entry, its state read each time the menu opens; add an entry for another switch
  static void ffx_toggle_encounters(void) { dm_ffx_button(4); }
@@ -165,8 +181,8 @@ index 4e4c839..1393b64 100644
 +    {"Overdrive auto", NULL, NULL, (int)(sizeof k_od_auto / sizeof *k_od_auto)},
  };
  int dm_game_switches(void) { return ffxZones() && dm_ffx_context() != -1 ? (int)(sizeof k_switch / sizeof *k_switch) : 0; }
- const char *dm_game_switches_title(void) { return "Boosters"; }
- const char *dm_game_switch_title(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].title : ""; }
+ const char *dm_game_switches_title(void) { return "Boosters"; }   // the same name in English
+ const char *dm_game_switch_title(int i) { return i >= 0 && i < dm_game_switches() ? fxWordC(k_switch[i].title) : ""; }
 -int dm_game_switch_state(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].state() : -1; }
 +int dm_game_switch_state(int i) { return i >= 0 && i < dm_game_switches() && k_switch[i].state ? k_switch[i].state() : -1; }
 +int dm_game_switch_children(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].children : 0; }
@@ -178,7 +194,7 @@ index 4e4c839..1393b64 100644
 +    if (dm_game_switch_children(i) <= 0) return "";
 +    line[0] = 0;
 +    for (int k = 0; k < dm_game_switch_children(i); k++) if (ffx_od_auto_state(k)) { if (line[0]) strlcat(line, ", ", sizeof line); strlcat(line, k_od_auto[k].name, sizeof line); }
-+    if (!line[0]) strlcpy(line, "Aucun", sizeof line);
++    if (!line[0]) strlcpy(line, fxWordC("Aucun"), sizeof line);
 +    return line;
 +}
  void dm_game_switch_toggle(int i) {
@@ -261,7 +277,7 @@ index aa3bc6e..8375cac 100644
          XCTAssertEqual(row.title, "Rencontres aléatoires")
          XCTAssertEqual(row.state, .on, "the harness starts with encounters on")
 diff --git a/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m b/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m
-index c0eb6e9..3b7f1e2 100644
+index 10a6fb2..ef326fa 100644
 --- a/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m
 +++ b/dm/ios/tests/duo-ffx/Tests/DuoHarnessTests.m
 @@ -1595,7 +1595,7 @@ - (UIView *)ffxFoldedPadWithContext:(int)ctx {
@@ -291,7 +307,7 @@ index c0eb6e9..3b7f1e2 100644
      XCTAssertEqualObjects(@(dm_game_switches_title()), @"Boosters");
      XCTAssertEqualObjects(@(dm_game_switch_title(0)), @"Rencontres aléatoires");
      XCTAssertEqual(dm_game_switch_state(0), 1);
-@@ -1904,7 +1904,9 @@ - (void)testFfxGamepadShowsTheRightControlsPerContextAndShape {
+@@ -1937,7 +1937,9 @@ - (void)testFfxGamepadShowsTheRightControlsPerContextAndShape {
              XCTAssertEqualObjects(icon.accessibilityIdentifier, ctx == 1 ? @"hand.tap.fill" : @"checkmark", @"%@", where);
              XCTAssertNotNil(icon.image);
              XCTAssertNotNil([self ffxPlate:@"Plus de touches" inPad:pad], @"the drawer's key (%@)", where);
@@ -302,7 +318,7 @@ index c0eb6e9..3b7f1e2 100644
              XCTAssertEqual([self ffxPlate:@"Perso ◀" inPad:pad] != nil, ctx == 2 && sh.persoRoom, @"Perso ◀ in menus where there is room (%@)", where);
              XCTAssertEqual([self ffxPlate:@"Perso ▶" inPad:pad] != nil, ctx == 2 && sh.persoRoom, @"Perso ▶ (%@)", where);
              if (hint) XCTAssertEqualWithAccuracy(hint.bounds.size.width, round(52 * u) * 2, 0.5, @"ring 104 u (%@)", where);
-@@ -2124,7 +2126,7 @@ - (void)testFfxDrawerOpensClosesAndItsKeysHold {
+@@ -2157,7 +2159,7 @@ - (void)testFfxDrawerOpensClosesAndItsKeysHold {
      // battle: its own keys; the context changing shuts it
      [self fxContext:3 pad:pad]; more = [self ffxPlate:@"Plus de touches" inPad:pad];
      [self ffxTap:more.center onPad:pad held:0.1];
@@ -311,7 +327,7 @@ index c0eb6e9..3b7f1e2 100644
      [self fxContext:2 pad:pad]; XCTAssertNil([self fxView:@"Tiroir" inPad:pad], @"shut by the context change");
      // unknown program: letters
      [self fxContext:0 pad:pad]; more = [self ffxPlate:@"Plus de touches" inPad:pad]; [self ffxTap:more.center onPad:pad held:0.1];
-@@ -2145,7 +2147,7 @@ - (void)testFfxDrawerKeepsSixMenuKeysWhereThereIsNoRoomForPerso {
+@@ -2178,7 +2180,7 @@ - (void)testFfxDrawerKeepsSixMenuKeysWhereThereIsNoRoomForPerso {
          XCTAssertEqualObjects([[self fxView:@"Tiroir" inPad:pad].subviews valueForKey:@"accessibilityLabel"], (@[@"Perso ◀", @"Perso ▶", @"Page ▲", @"Page ▼", @"Aide", @"État"]), @"%s", kFxShapes[s].name);
          // the field: Retour (B) is a plate, but Marcher (a toggle of B) stays; no other key repeated anywhere
          [self fxContext:1 pad:pad]; [self ffxTap:[self ffxPlate:@"Plus de touches" inPad:pad].center onPad:pad held:0.1];
@@ -320,7 +336,7 @@ index c0eb6e9..3b7f1e2 100644
      }
      duo_harness_ffx_set(-9, -9);
  }
-@@ -2154,7 +2156,7 @@ - (void)testFfxMarcherKeepsBHeldUntilTappedOrTheFieldEnds {
+@@ -2187,7 +2189,7 @@ - (void)testFfxMarcherKeepsBHeldUntilTappedOrTheFieldEnds {
      UIView *more = [self ffxPlate:@"Plus de touches" inPad:pad];
      [self ffxTap:more.center onPad:pad held:0.1];
      UIView *panel = [self fxView:@"Tiroir" inPad:pad];
@@ -329,7 +345,7 @@ index c0eb6e9..3b7f1e2 100644
      UIView *walk = panel.subviews[2]; CGPoint p = [panel convertPoint:walk.center toView:pad];
      [self ffxTap:p onPad:pad held:0.1];
      XCTAssertEqual(duo_harness_ffx_keys(), DM_BTN_B, @"B stays held after the lift");
-@@ -2257,4 +2259,38 @@ - (void)testFfxNoTouchReachesTheGameAndAControllerHidesEverything {
+@@ -2290,4 +2292,38 @@ - (void)testFfxNoTouchReachesTheGameAndAControllerHidesEverything {
      duo_harness_ffx_set(-9, -9);
  }
  

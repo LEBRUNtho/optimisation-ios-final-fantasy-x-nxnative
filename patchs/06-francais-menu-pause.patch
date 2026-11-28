@@ -8,6 +8,10 @@
 # dm/ios/Sources/front_ios.m (front_ios_menu_pause), DmGamepad.m (classe DmMenuButton), dm/host/hle_os.c, dm.h, hle.h : le jeu se
 #   met en pause tant que le menu est ouvert (horloge du jeu gelée par une raison 5, son suspendu, dernière image gardée).
 #   Pour FINAL FANTASY X/X-2 seulement.
+# Langue de la manette (DmGamepad.m, LauncherSettings.swift, DmGameMenu.h) : dm_lang_french() (DmText.isFrench, exporté en C) dit si
+#   la langue du jeu est le français. Les mots de la manette de 05 et des deux sections du menu restent en français dans une
+#   construction en français (-l fr), sinon ils passent en anglais (table k_fx_english, mot français vers mot anglais) ; le nom
+#   VoiceOver de la roue (« Réglages » / « Settings ») suit la même fonction.
 # Dépendances : s'applique seul, mais ses blocs de DmGamepad.m appellent ffxZones, fxPref, ffxPoll et fxSettingsChanged, ajoutés
 # par 05 : à appliquer après 05.
 # Base : nxnative, commit c56ec4d7e411662949a199e87d41aef6d7b64e2c (https://github.com/seedds/nxnative).
@@ -62,13 +66,14 @@ index 5f698d1..a3864a8 100644
  // Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
  __thread uint64_t dm_clock_reads;
 diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
-index 784727b..534a169 100644
+index 784727b..56747b2 100644
 --- a/dm/ios/Sources/DmGameMenu.h
 +++ b/dm/ios/Sources/DmGameMenu.h
-@@ -12,6 +12,21 @@ bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
+@@ -12,6 +12,22 @@ bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
  void dm_pad_layout_set(int layout);   // releases every touch first, and is saved for the next start
  void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
  bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
++bool dm_lang_french(void);   // LauncherSettings.swift: the game language is French (DmText.isFrench: DM_LANG fr, fr-CA…); the gamepad's words follow it (DmGamepad.m)
 +void front_ios_menu_pause(int on);   // front_ios.m: 1 as the menu shows, 0 as it ends (DmGamepad.m DmMenuButton, FINAL FANTASY X/X-2 only): the game pauses under it
 +// The game's own switches (DmGamepad.m; FINAL FANTASY X/X-2's "Boosters" section), shown in a section of their own; none for most games
 +int dm_game_switches(void);                   // how many (0: no section)
@@ -88,10 +93,35 @@ index 784727b..534a169 100644
  }
  #endif
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index 1287461..4e4c839 100644
+index 1287461..c45d5ef 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -297,6 +297,17 @@ @interface DmMenuButton : UIButton
+@@ -151,6 +151,24 @@ static void phone_motion_start(UIView *body) {
+     {0, @"", @"ellipsis", @"Plus de touches"},
+     {DM_BTN_L, @"Perso", @"arrowtriangle.left.fill", @"Perso ◀", YES}, {DM_BTN_R, @"Perso", @"arrowtriangle.right.fill", @"Perso ▶", YES}};
+ static BOOL ffxZones(void) { return !strcmp(DM_GAME_ID, "0100B3600AE9A000") || !strcmp(DM_GAME_ID, "0100BC300CB48000"); }
++// The gamepad's words follow the game language as the app's texts do (dm_lang_french: DmText, LauncherSettings.swift): the French words of this file are the source, and in
++// any other language each one reads as its English one below, the name FINAL FANTASY X's English text uses where it has one. A word not listed reads the same in both
++static const char *const k_fx_english[][2] = {
++    {"Retour", "Back"}, {"Relève", "Switch"}, {"Défense", "Defend"}, {"Plus de touches", "More keys"}, {"Perso", "Char"}, {"Perso ◀", "Char ◀"}, {"Perso ▶", "Char ▶"},
++    {"Aide", "Help"}, {"État", "Status"}, {"Passer", "Skip"}, {"Marcher", "Walk"}, {"Repère du stick", "Stick guide"},
++    {"Croix haut", "D-pad up"}, {"Croix droite", "D-pad right"}, {"Croix bas", "D-pad down"}, {"Croix gauche", "D-pad left"}, {"Valider", "Confirm"}, {"Tiroir", "Drawer"},
++    {"Touche ", "Key "}, {"gauche", "left"}, {"haut", "up"}, {"bas", "down"}, {"droite", "right"}, {"Tourner", "Rotate"},
++    {"Rencontres aléatoires coupées", "Random encounters off"}, {"Rencontres aléatoires", "Random encounters"},
++    {"Manette tactile", "Touch controls"}, {"Taille des touches", "Button size"}, {"Normale", "Normal"}, {"Petite", "Small"}, {"Grande", "Large"},
++    {"Opacité des touches", "Button opacity"}, {"100\u00a0%", "100%"}, {"70\u00a0%", "70%"}, {"45\u00a0%", "45%"}, {"25\u00a0%", "25%"},
++    {"Manette à l'écran", "On-screen controls"}, {"Affichée", "Shown"}, {"Masquée", "Hidden"},
++};
++static const char *fxWordC(const char *fr) {   // fr itself in a French build (and for a word that reads the same: Menu, Pause, Page, CTB, Action, Stick, the key letters)
++    if (!fr || dm_lang_french()) return fr;
++    for (size_t i = 0; i < sizeof k_fx_english / sizeof *k_fx_english; i++) if (!strcmp(fr, k_fx_english[i][0])) return k_fx_english[i][1];
++    return fr;
++}
++static NSString *fxWord(NSString *fr) { const char *s = fr.UTF8String, *e = fxWordC(s); return e == s ? fr : @(e); }
+ static UIFont *ffxFont(CGFloat size) {
+     UIFont *f = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+     return [UIFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded] size:size];
+@@ -297,6 +315,17 @@ @interface DmMenuButton : UIButton
  @end
  @implementation DmMenuButton
  - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e { DmGamepad *pad = (DmGamepad *)self.superview; return [pad menuTakes:[self convertPoint:p toView:pad]]; }
@@ -109,7 +139,112 @@ index 1287461..4e4c839 100644
  @end
  static __weak DmGamepad *g_view;
  static void pads_start(void);   // Physical controllers, below
-@@ -1932,6 +1943,43 @@ int front_ctrl_support(int min, int max) {
+@@ -394,9 +423,8 @@ - (instancetype)initWithFrame:(CGRect)f {
+         _menu = [DmMenuButton buttonWithType:UIButtonTypeCustom];
+         _menu.backgroundColor = k_idle; _menu.layer.borderColor = k_line.CGColor; _menu.layer.borderWidth = 1.5;
+         _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.2; _menu.layer.shadowRadius = 3; _menu.layer.shadowOffset = CGSizeMake(0, 1);
+-        // Its VoiceOver name: not "Menu", FINAL FANTASY X's Menu key's (k_fb); in French "Réglages" (the game language, DM_LANG, as DmText reads it), else "Settings"
+-        const char *lang = getenv("DM_LANG");
+-        _menu.tintColor = k_text; _menu.accessibilityLabel = lang && !strncmp(lang, "fr", 2) && (!lang[2] || lang[2] == '-' || lang[2] == '_') ? @"Réglages" : @"Settings";
++        // Its VoiceOver name: not "Menu", FINAL FANTASY X's Menu key's (k_fb); in French "Réglages" (the game language, dm_lang_french), else "Settings"
++        _menu.tintColor = k_text; _menu.accessibilityLabel = dm_lang_french() ? @"Réglages" : @"Settings";
+         _menu.menu = CFBridgingRelease(dm_game_menu()); _menu.showsMenuAsPrimaryAction = YES;
+         __weak DmGamepad *weakSelf = self;
+         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
+@@ -408,15 +436,15 @@ - (instancetype)initWithFrame:(CGRect)f {
+             _fxDeck.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+             [self insertSubview:_fxDeck belowSubview:_menu];
+             for (int i = 0; i < FB_N; i++) {
+-                _fb[i] = [DmFfxPlate new]; _fb[i].big = big; _fb[i].trailing = k_fb[i].trailing; [_fb[i] setTitle:k_fb[i].title symbol:k_fb[i].symbol];
+-                if (k_fb[i].label) _fb[i].accessibilityLabel = k_fb[i].label;
++                _fb[i] = [DmFfxPlate new]; _fb[i].big = big; _fb[i].trailing = k_fb[i].trailing; [_fb[i] setTitle:fxWord(k_fb[i].title) symbol:k_fb[i].symbol];
++                if (k_fb[i].label) _fb[i].accessibilityLabel = fxWord(k_fb[i].label);
+                 [_fxDeck addSubview:_fb[i]];
+             }
+             [self fxBuild];
+             _menuFill = [CAGradientLayer layer]; _menuFill.hidden = YES; [_menu.layer insertSublayer:_menuFill atIndex:0];
+             _moon = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:@"moon.zzz.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]
+                                                         imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.8] renderingMode:UIImageRenderingModeAlwaysOriginal]];
+-            _moon.userInteractionEnabled = NO; _moon.hidden = YES; _moon.accessibilityLabel = @"Rencontres aléatoires coupées";
++            _moon.userInteractionEnabled = NO; _moon.hidden = YES; _moon.accessibilityLabel = fxWord(@"Rencontres aléatoires coupées");
+             [self addSubview:_moon];
+             _ffxCtx = dm_ffx_context(); _ffxEnc = dm_ffx_encounters(); _ffxFront = -1;
+             __weak typeof(self) weak = self;
+@@ -926,7 +954,7 @@ - (void)ffxUp:(UITouch *)t button:(int)k fire:(BOOL)ended { (void)t; (void)k; (v
+ typedef struct { uint32_t key; NSString *title, *symbol, *label; BOOL toggle; } FxKeySpec;
+ static int fxDrawerSpecs(int ctx, FxKeySpec *o) {
+     int n = 0;
+-    #define K(k, t, s, l, tg) do { o[n].key = k; o[n].title = t; o[n].symbol = s; o[n].label = l; o[n].toggle = tg; n++; } while (0)
++    #define K(k, t, s, l, tg) do { o[n].key = k; o[n].title = fxWord(t); o[n].symbol = s; o[n].label = fxWord(l); o[n].toggle = tg; n++; } while (0)
+     switch (ctx) {
+     case 2: K(DM_BTN_L, @"Perso", @"arrowtriangle.left.fill", @"Perso ◀", NO); K(DM_BTN_R, @"Perso", @"arrowtriangle.right.fill", @"Perso ▶", NO);
+             K(DM_BTN_ZL, @"Page", @"arrowtriangle.up.fill", @"Page ▲", NO); K(DM_BTN_ZR, @"Page", @"arrowtriangle.down.fill", @"Page ▼", NO);
+@@ -944,25 +972,25 @@ static int fxDrawerSpecs(int ctx, FxKeySpec *o) {
+ - (void)fxBuild {
+     _fxDir = [NSMapTable strongToStrongObjectsMapTable]; _fxKeys = [NSMutableArray array]; _fxCtxShown = -9; _fxWalkIdx = -1;
+     UIColor *base = fxRGBA(20, 22, 40, 0.45), *line = fxRGBA(190, 200, 255, 0.5);
+-    _fxHint = [[DmOdPad alloc] initWithFill:base pressedAlpha:0.45 border:line width:1.5]; _fxHint.accessibilityLabel = @"Repère du stick"; _fxHint.layer.shadowOpacity = 0;
++    _fxHint = [[DmOdPad alloc] initWithFill:base pressedAlpha:0.45 border:line width:1.5]; _fxHint.accessibilityLabel = fxWord(@"Repère du stick"); _fxHint.layer.shadowOpacity = 0;
+     _fxRing = [[DmOdPad alloc] initWithFill:base pressedAlpha:0.45 border:line width:1.5]; _fxRing.accessibilityLabel = @"Stick";
+     _fxKnob = [[DmOdPad alloc] initWithFill:fxRGBA(210, 220, 255, 0.75) pressedAlpha:0.9 border:[UIColor colorWithWhite:1 alpha:0.6] width:1]; _fxKnob.layer.shadowOpacity = 0.3;
+     static NSString *const arrows[4] = {@"arrowtriangle.up.fill", @"arrowtriangle.right.fill", @"arrowtriangle.down.fill", @"arrowtriangle.left.fill"};
+     static NSString *const names[4] = {@"Croix haut", @"Croix droite", @"Croix bas", @"Croix gauche"};
+     for (int i = 0; i < 4; i++) {
+         _fxArm[i] = [[DmOdPad alloc] initWithFill:fxRGBA(20, 22, 40, 0.55) pressedAlpha:0.85 border:fxRGBA(190, 200, 255, 0.45) width:1];
+-        _fxArm[i].accessibilityLabel = names[i]; _fxArm[i].layer.shadowOpacity = 0.28; _fxArm[i].layer.shadowRadius = 4; _fxArm[i].layer.shadowOffset = CGSizeMake(0, 1);
++        _fxArm[i].accessibilityLabel = fxWord(names[i]); _fxArm[i].layer.shadowOpacity = 0.28; _fxArm[i].layer.shadowRadius = 4; _fxArm[i].layer.shadowOffset = CGSizeMake(0, 1);
+         _fxArrow[i] = [UIImageView new]; _fxArrow[i].contentMode = UIViewContentModeCenter; _fxArrow[i].accessibilityIdentifier = arrows[i];
+         [_fxArm[i] addSubview:_fxArrow[i]];
+     }
+     _fxHub = [UIView new]; _fxHub.userInteractionEnabled = NO; _fxHub.backgroundColor = fxRGBA(20, 22, 40, 0.32); _fxHub.layer.cornerCurve = kCACornerCurveContinuous;
+-    _fxOk = [UIView new]; _fxOk.userInteractionEnabled = NO; _fxOk.accessibilityLabel = @"Valider";
++    _fxOk = [UIView new]; _fxOk.userInteractionEnabled = NO; _fxOk.accessibilityLabel = fxWord(@"Valider");
+     _fxOkFill = [CAGradientLayer layer]; [_fxOk.layer addSublayer:_fxOkFill];
+     _fxOk.layer.borderWidth = 1.5; _fxOk.layer.borderColor = fxRGBA(190, 200, 255, 0.55).CGColor;
+     _fxOk.layer.shadowColor = UIColor.blackColor.CGColor; _fxOk.layer.shadowOpacity = 0.28; _fxOk.layer.shadowRadius = 4; _fxOk.layer.shadowOffset = CGSizeMake(0, 1);
+     _fxOkIcon = [UIImageView new]; _fxOkIcon.contentMode = UIViewContentModeCenter; _fxOkText = [UILabel new]; _fxOkText.textAlignment = NSTextAlignmentCenter;
+     [_fxOk addSubview:_fxOkIcon]; [_fxOk addSubview:_fxOkText];
+-    _fxPanel = [UIView new]; _fxPanel.userInteractionEnabled = NO; _fxPanel.accessibilityLabel = @"Tiroir";
++    _fxPanel = [UIView new]; _fxPanel.userInteractionEnabled = NO; _fxPanel.accessibilityLabel = fxWord(@"Tiroir");
+     _fxPanel.backgroundColor = fxRGBA(12, 14, 32, 0.72); _fxPanel.layer.borderWidth = 1; _fxPanel.layer.borderColor = fxRGBA(190, 200, 255, 0.35).CGColor;
+     _fxPanel.layer.cornerCurve = kCACornerCurveContinuous; _fxPanel.layer.shadowColor = UIColor.blackColor.CGColor; _fxPanel.layer.shadowOpacity = 0.35; _fxPanel.layer.shadowRadius = 8;
+     _fxPanel.layer.shadowOffset = CGSizeMake(0, 2);
+@@ -1117,7 +1145,7 @@ - (void)fxLayout {
+         self->_fxOkIcon.image = [[UIImage systemImageNamed:ctx == 1 ? k_fx_action_symbol : @"checkmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:round(20 * u) weight:UIImageSymbolWeightBold]]
+                                  imageWithTintColor:[UIColor colorWithWhite:1 alpha:0.95] renderingMode:UIImageRenderingModeAlwaysOriginal];
+         [self->_fxOkIcon sizeToFit];
+-        NSString *word = ctx == 1 ? @"Action" : @"Valider";
++        NSString *word = fxWord(ctx == 1 ? @"Action" : @"Valider");
+         self->_fxOkIcon.accessibilityIdentifier = ctx == 1 ? k_fx_action_symbol : @"checkmark";
+         self->_fxOkText.attributedText = [[NSAttributedString alloc] initWithString:word attributes:@{NSFontAttributeName: ffxFont(round(11 * u * 2) / 2), NSKernAttributeName: @0.2,
+             NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.92]}];
+@@ -1394,7 +1422,7 @@ - (void)fxSync {
+     }
+     for (int i = 0; i < (int)_fxKeys.count; i++) { _fxKeys[i].pressed = (keysOn >> i) & 1; _fxKeys[i].lit = i == _fxWalkIdx && _fxWalk; }
+     DmFfxPlate *m = _fb[FB_MORE];   // "•••" shows a walker while Marcher is on (the drawer may be shut)
+-    [m setTitle:@"" symbol:_fxWalk ? @"figure.walk" : @"ellipsis"]; m.accessibilityLabel = k_fb[FB_MORE].label; m.lit = _fxWalk || _fxDrawer;
++    [m setTitle:@"" symbol:_fxWalk ? @"figure.walk" : @"ellipsis"]; m.accessibilityLabel = fxWord(k_fb[FB_MORE].label); m.lit = _fxWalk || _fxDrawer;
+ }
+ 
+ // ---- FINAL FANTASY X's overdrive inputs ----
+@@ -1433,14 +1461,14 @@ - (void)odPoll {
+     } else if (m == OD_KEYS) {
+         for (int i = 0; i < n; i++) {
+             DmOdPad *k = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:20 / 255.0 green:22 / 255.0 blue:40 / 255.0 alpha:0.62] pressedAlpha:0.85 border:[UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.5] width:1];
+-            k.bit = bits[i]; k.accessibilityLabel = [@"Touche " stringByAppendingString:odKeyName(bits[i])];
++            k.bit = bits[i]; k.accessibilityLabel = [fxWord(@"Touche ") stringByAppendingString:fxWord(odKeyName(bits[i]))];
+             [_odKeys addObject:k]; [_odViews addObject:k];
+         }
+     } else {
+         _odBase = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:20 / 255.0 green:22 / 255.0 blue:40 / 255.0 alpha:0.45] pressedAlpha:0.45 border:[UIColor colorWithRed:190 / 255.0 green:200 / 255.0 blue:1 alpha:0.5] width:1.5];
+         _odKnob = [[DmOdPad alloc] initWithFill:[UIColor colorWithRed:210 / 255.0 green:220 / 255.0 blue:1 alpha:0.75] pressedAlpha:0.9 border:[UIColor colorWithWhite:1 alpha:0.6] width:1];
+         _odBase.accessibilityLabel = @"Joystick"; _odKnob.layer.shadowOpacity = 0.3;
+-        _odHint = odLabel(@"Tourner", odFont(12, UIFontWeightSemibold), 0.8);
++        _odHint = odLabel(fxWord(@"Tourner"), odFont(12, UIFontWeightSemibold), 0.8);
+         _odHint.layer.shadowColor = UIColor.blackColor.CGColor; _odHint.layer.shadowOpacity = 0.6; _odHint.layer.shadowRadius = 2; _odHint.layer.shadowOffset = CGSizeZero;
+         [_odViews addObjectsFromArray:@[_odBase, _odKnob, _odHint]];
+     }
+@@ -1932,6 +1960,43 @@ int front_ctrl_support(int min, int max) {
      return g_cp_ok;
  }
  
@@ -120,8 +255,8 @@ index 1287461..4e4c839 100644
 +    {"Rencontres aléatoires", dm_ffx_encounters, ffx_toggle_encounters},
 +};
 +int dm_game_switches(void) { return ffxZones() && dm_ffx_context() != -1 ? (int)(sizeof k_switch / sizeof *k_switch) : 0; }
-+const char *dm_game_switches_title(void) { return "Boosters"; }
-+const char *dm_game_switch_title(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].title : ""; }
++const char *dm_game_switches_title(void) { return "Boosters"; }   // the same name in English
++const char *dm_game_switch_title(int i) { return i >= 0 && i < dm_game_switches() ? fxWordC(k_switch[i].title) : ""; }
 +int dm_game_switch_state(int i) { return i >= 0 && i < dm_game_switches() ? k_switch[i].state() : -1; }
 +void dm_game_switch_toggle(int i) {
 +    if (i < 0 || i >= dm_game_switches() || k_switch[i].state() < 0) return;
@@ -137,10 +272,10 @@ index 1287461..4e4c839 100644
 +    {"Manette à l'écran", 2, {"Affichée", "Masquée"}},
 +};
 +int dm_game_choices(void) { return ffxZones() && dm_ffx_context() != -1 && dm_pad_layout() == 2 ? (int)(sizeof k_choice / sizeof *k_choice) : 0; }
-+const char *dm_game_choices_title(void) { return "Manette tactile"; }
-+const char *dm_game_choice_title(int i) { return i >= 0 && i < dm_game_choices() ? k_choice[i].title : ""; }
++const char *dm_game_choices_title(void) { return fxWordC("Manette tactile"); }
++const char *dm_game_choice_title(int i) { return i >= 0 && i < dm_game_choices() ? fxWordC(k_choice[i].title) : ""; }
 +int dm_game_choice_options(int i) { return i >= 0 && i < dm_game_choices() ? k_choice[i].n : 0; }
-+const char *dm_game_choice_option(int i, int k) { return k >= 0 && k < dm_game_choice_options(i) ? k_choice[i].opts[k] : ""; }
++const char *dm_game_choice_option(int i, int k) { return k >= 0 && k < dm_game_choice_options(i) ? fxWordC(k_choice[i].opts[k]) : ""; }
 +int dm_game_choice_value(int i) { return i >= 0 && i < dm_game_choices() ? fxPref(i) : -1; }
 +void dm_game_choice_set(int i, int k) {
 +    if (k < 0 || k >= dm_game_choice_options(i)) return;
@@ -401,10 +536,10 @@ index e6f79ea..2d5e8e4 100644
                  }
              default:
 diff --git a/dm/ios/Sources/LauncherSettings.swift b/dm/ios/Sources/LauncherSettings.swift
-index 29e9e73..497cb2d 100644
+index 29e9e73..0ea4894 100644
 --- a/dm/ios/Sources/LauncherSettings.swift
 +++ b/dm/ios/Sources/LauncherSettings.swift
-@@ -34,6 +34,101 @@ struct Setting: Decodable, Identifiable {
+@@ -34,6 +34,106 @@ struct Setting: Decodable, Identifiable {
  }
  struct SettingsFile: Decodable { let settings: [Setting] }
  
@@ -502,6 +637,11 @@ index 29e9e73..497cb2d 100644
 +        "Play This iPhone's Save": "Jouer la sauvegarde de cet iPhone", "Play Without Sending": "Jouer sans envoyer",
 +    ]
 +}
++
++// The same choice for the C and Objective-C side (DmGameMenu.h): FINAL FANTASY X's touch gamepad and its in-game menu rows (DmGamepad.m) are in French in a French build,
++// in English otherwise, as these texts are
++@_cdecl("dm_lang_french")
++public func dmLangFrench() -> Bool { DmText.isFrench }
 +
  // The Frame rate row offers 40 and 120 only where the screen shows 120 Hz: on an iPhone or iPad the host's reading of the game's screen (front_ios.m front_screen_max_fps:
  // 60 on a screen below 120 Hz and in Low Power Mode, where the host holds 30 or 60 anyway, hle_nvn.c fps40_refused / high_cap_tick). The value in use stays listed, so a
